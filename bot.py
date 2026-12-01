@@ -550,9 +550,11 @@ def next_category_url(data, block, url):
     return safe_url(urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), '')))
 
 def parse_category_dom(soup, url, documents):
-    section = soup.select_one("section[data-testid='serp-results']")
+    section = soup.select_one("[data-testid='serp-results']")
     if section is None:
-        raise SourceError('Не найдены данные категории OpenSooq.')
+        if not soup.select_one('a.postListItemData[data-id1][href]'):
+            raise SourceError('Не найдены данные категории OpenSooq.')
+        section = soup.select_one('main') or soup
     metadata = {}
     for obj in walk(documents):
         listing = obj.get('listings')
@@ -565,17 +567,24 @@ def parse_category_dom(soup, url, documents):
     cards = section.select('a.postListItemData[data-id1][href]')
     for node in cards:
         ad_id = str(node.get('data-id1', ''))
-        heading = node.find(['h2', 'h3'])
-        if not ad_id.isdecimal() or heading is None or ad_id in seen:
+        heading = node.find(['h2', 'h3']) or node.select_one('[data-testid="listing-title"], [data-testid="post-title"]')
+        title = heading.get_text(' ', strip=True) if heading else plain(node.get('aria-label') or node.get('title'))
+        if not title:
+            image_tag = node.find('img', alt=True)
+            title = plain(image_tag.get('alt')) if image_tag else ''
+        if not ad_id.isdecimal() or not title or ad_id in seen:
             continue
-        ad_url = safe_url(node['href'], url)
+        try:
+            ad_url = safe_url(node['href'], url)
+        except ValueError:
+            continue
         if not re.search('/(?:search|lists)/' + re.escape(ad_id) + '(?:/|$)', urlsplit(ad_url).path):
             continue
         seen.add(ad_id)
         post = metadata.get(ad_id, {})
         cat_data = category_codes(post)
         main_category, subcategory = (cat_data[0], cat_data[1])
-        price_node = heading.find_previous_sibling('span')
+        price_node = heading.find_previous_sibling('span') if heading else None
         price_text = price_node.get_text(' ', strip=True) if price_node else ''
         currency_match = re.search('\\b([A-Z]{3})\\b', price_text)
         media = node.select_one("[data-testid='serp-listing-carousel'] img")
@@ -583,7 +592,7 @@ def parse_category_dom(soup, url, documents):
         status = node.find('span', recursive=False)
         camera = node.select_one("svg[data-name='iconCamera2']")
         ad = dict.fromkeys(METRICS)
-        ad.update(id=ad_id, url=ad_url, title=heading.get_text(' ', strip=True), description='', price=number(price_text) if currency_match else None, currency=currency_match[1] if currency_match else '', images=[image] if image else [], photos=count(camera.parent.get_text(' ', strip=True)) if camera else None, seller_id=str(post.get('member_id') or ''), seller_name='', seller_url='', category_code=main_category, subcategory_code=subcategory, location=', '.join(filter(None, [plain(post.get('neighborhoodName') or node.get('data-nhood')), plain(post.get('city_reporting') or node.get('data-city'))])), published='', posted_label=relative_label(status.get_text(' ', strip=True)) if status else '')
+        ad.update(id=ad_id, url=ad_url, title=title, description='', price=number(price_text) if currency_match else None, currency=currency_match[1] if currency_match else '', images=[image] if image else [], photos=count(camera.parent.get_text(' ', strip=True)) if camera else None, seller_id=str(post.get('member_id') or ''), seller_name='', seller_url='', category_code=main_category, subcategory_code=subcategory, location=', '.join(filter(None, [plain(post.get('neighborhoodName') or node.get('data-nhood')), plain(post.get('city_reporting') or node.get('data-city'))])), published='', posted_label=relative_label(status.get_text(' ', strip=True)) if status else '')
         ads.append(ad)
     if cards and (not ads):
         raise SourceError('Новый формат объявлений категории не удалось прочитать.')
@@ -634,6 +643,8 @@ def parse_category(raw, url):
             ad['seller_url'] = safe_url(f'/{locale}/mid/{username}', url)
         ads.append(ad)
     if block['items'] and (not ads):
+        if soup.select_one('a.postListItemData[data-id1][href]'):
+            return parse_category_dom(soup, url, documents)
         raise SourceError('Объявления категории имеют неизвестную структуру.')
     return (ads, next_category_url(data, block, url))
 
@@ -1263,9 +1274,17 @@ async def read_rendered_document(page, reader, url, *, render_timeout=18, settle
                     cards = len(soup.select('a.postListItemData[data-id1][href]'))
                     next_data = soup.find('script', id='__NEXT_DATA__') is not None
                     flight_data = bool(flight(soup))
+                    parse_issue = ''
+                    if '/mid/' not in urlsplit(url).path and not re.search(r'/(?:search|lists)/\d+', urlsplit(url).path):
+                        try:
+                            await asyncio.to_thread(parse_category, snapshot, url)
+                        except (SourceError, ValueError, KeyError, TypeError) as error:
+                            parse_issue = error_text(error)[:160]
                     detail = f'HTTP {response.status if response else "нет ответа"}; заголовок «{title}»; карточек {cards}; NEXT_DATA={next_data}; Flight={flight_data}; HTML={len(snapshot)}'
                 except Exception:
                     detail = f'HTTP {response.status if response else "нет ответа"}; содержимое страницы недоступно'
+                if 'parse_issue' in locals() and parse_issue:
+                    detail += '; разбор: ' + parse_issue
                 detail = error_text(detail)
                 log.warning('[parser_browser] host=%s reason=browser_render_timeout detail=%s', urlsplit(url).hostname, detail)
                 raise SourceError('Chrome не получил данные объявлений. ' + detail, reason='browser_render_timeout')
@@ -2555,7 +2574,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text('Открыть меню — /start. Начать поиск — /check.')
         return
     if command == '/version':
-        await message.reply_text('Версия v39-r4 · загрузка HTTP с резервным Chrome.')
+        await message.reply_text('Версия v39-r5 · загрузка HTTP с резервным Chrome.')
         return
     if not service.permitted(user.id):
         await handle_commands(update, context)
