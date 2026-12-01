@@ -1132,6 +1132,8 @@ def source_failure_text(exc):
     if isinstance(exc, BrowserUnavailable):
         return 'Не запустился браузер парсера. ' + error_text(exc)[:600]
     reason = getattr(exc, 'reason', '')
+    if reason == 'browser_render_timeout':
+        return error_text(exc)
     labels = {'waf_challenge': 'Сайт запросил AWS WAF Challenge. Страница выдачи не получена.', 'waf_captcha': 'Сайт запросил CAPTCHA. Страница выдачи не получена.', 'http202': 'HTTP 202: сайт не вернул обычную страницу выдачи. Защита сайта пока не подтверждена.', 'access_check': 'Сайт показал страницу проверки доступа вместо объявлений.', 'rate_limit': 'HTTP 429: сайт ограничил частоту запросов. Дождитесь окончания паузы.', 'rate_limit_pause': 'Действует пауза после ограничения запросов сайтом.', 'network': 'Не удалось получить ответ через текущее соединение.', 'browser_timeout': 'Chrome не успел загрузить страницу. Повторите /testsource.', 'browser_network': 'Не удалось загрузить страницу в Chrome. Повторите /testsource и проверьте лог [parser_browser].', 'country_redirect': 'Сайт перенаправил Chrome в другую страну. Выдача не использована.', 'browser_redirect': 'Chrome перенаправлен на другую страницу. Выдача не использована.', 'browser_public_only': 'Для браузерного поиска выберите страну через меню «Страны»: её публичную выдачу /en/find.', 'browser_render_timeout': 'Chrome не получил готовые данные объявлений. Проверьте доступ сайта через /testsource.', 'proxy_connection': 'Chrome не смог подключиться через прокси. Проверьте /proxies и /newproxy.'}
     if reason in labels:
         return labels[reason]
@@ -1253,7 +1255,20 @@ async def read_rendered_document(page, reader, url, *, render_timeout=18, settle
             if time.monotonic() >= deadline:
                 if response is not None:
                     reader.status_error(response.status, response.headers, urlsplit(url).hostname)
-                raise SourceError('Chrome не получил готовые данные объявлений за отведённое время.', reason='browser_render_timeout')
+                # Report bounded public-page metadata, never cookies or page HTML.
+                try:
+                    snapshot = await page.content()
+                    soup = await asyncio.to_thread(BeautifulSoup, snapshot, 'html.parser')
+                    title = plain(soup.title.get_text())[:120] if soup.title else 'без заголовка'
+                    cards = len(soup.select('a.postListItemData[data-id1][href]'))
+                    next_data = soup.find('script', id='__NEXT_DATA__') is not None
+                    flight_data = bool(flight(soup))
+                    detail = f'HTTP {response.status if response else "нет ответа"}; заголовок «{title}»; карточек {cards}; NEXT_DATA={next_data}; Flight={flight_data}; HTML={len(snapshot)}'
+                except Exception:
+                    detail = f'HTTP {response.status if response else "нет ответа"}; содержимое страницы недоступно'
+                detail = error_text(detail)
+                log.warning('[parser_browser] host=%s reason=browser_render_timeout detail=%s', urlsplit(url).hostname, detail)
+                raise SourceError('Chrome не получил данные объявлений. ' + detail, reason='browser_render_timeout')
             await asyncio.sleep(0.25)
     finally:
         page.remove_listener('response', observe)
@@ -2540,7 +2555,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text('Открыть меню — /start. Начать поиск — /check.')
         return
     if command == '/version':
-        await message.reply_text('Версия v39-r3 · загрузка HTTP с резервным Chrome.')
+        await message.reply_text('Версия v39-r4 · загрузка HTTP с резервным Chrome.')
         return
     if not service.permitted(user.id):
         await handle_commands(update, context)
