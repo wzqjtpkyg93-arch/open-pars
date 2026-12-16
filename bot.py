@@ -1126,7 +1126,7 @@ async def telegram_call(method, **kwargs):
             raise
         await asyncio.sleep(delay + 1)
         return await method(**kwargs)
-HELP_TEXT = 'ℹ️ Поиск объявлений\n/start — меню\n/check — поиск\n/pause — остановить\n/testsource — проверить выдачу\n/version — версия\n/saved — сохранённые поиски\n/id — мой ID\nФильтры и страны настраиваются кнопками меню.'
+HELP_TEXT = 'ℹ️ Поиск объявлений\n/start — меню\n/check — поиск\n/resume — продолжить за последние сутки\n/pause — остановить\n/testsource — проверить выдачу\n/version — версия\n/saved — сохранённые поиски\n/id — мой ID\nФильтры и страны настраиваются кнопками меню.'
 
 def help_text(user_id):
     return HELP_TEXT
@@ -1186,7 +1186,7 @@ async def test_source_message(update, context):
         await message.reply_text(source_country(source) + '\n' + source + '\n\n' + result)
 
 def report_text(stats, elapsed, outcome):
-    titles = {'complete': '✅ Поиск завершён', 'partial': '⚠️ Поиск завершён с замечаниями', 'error': '❌ Поиск прерван', 'stopped': '⏸ Поиск остановлен', 'limit': '📦 Достигнут лимит поиска'}
+    titles = {'complete': '✅ Поиск завершён', 'partial': 'Поиск завершён частично', 'error': '❌ Поиск прерван', 'stopped': '⏸ Поиск остановлен', 'limit': '📦 Достигнут лимит поиска'}
     seconds = max(0, round(elapsed))
     duration = f'{seconds // 60} мин. {seconds % 60} сек.' if seconds >= 60 else f'{seconds} сек.'
     text = f"<b>{titles[outcome]}</b>\n\nОтправлено объявлений: <b>{stats['sent']}</b>\nУже отправлялись: <b>{stats['duplicates']}</b>\nПроверены ранее: <b>{stats['previously_checked']}</b>\nПовторы продавцов: <b>{stats['seller_duplicates']}</b>\nВремя: <b>{duration}</b>\n\nСтраниц: {stats['pages']} · Объявлений: {stats['found']}\nПроверено объявлений: {stats['checked']}\nОтсеяно фильтрами: {stats['filtered']} · Ошибок: {stats['errors']}"
@@ -1292,6 +1292,8 @@ async def read_rendered_document(page, reader, url, *, render_timeout=18, settle
     finally:
         page.remove_listener('response', observe)
 
+TAB_CLOSE_TIMEOUT = 4
+
 class Service:
 
     def __init__(self, bot, allowed, path):
@@ -1300,7 +1302,14 @@ class Service:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS mobile_items(owner INTEGER,token TEXT,url TEXT,title TEXT,PRIMARY KEY(owner,token));
+        CREATE TABLE IF NOT EXISTS mobile_photos(owner INTEGER,token TEXT,uid TEXT,file TEXT,PRIMARY KEY(owner,token,uid));
+        """)
         self.db.executescript("\n            PRAGMA journal_mode=WAL;\n            CREATE TABLE IF NOT EXISTS users(chat INTEGER PRIMARY KEY, urls TEXT NOT NULL DEFAULT '[]', rules TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 0, minutes INTEGER NOT NULL DEFAULT 15, next_check REAL NOT NULL DEFAULT 0, last TEXT NOT NULL DEFAULT '');\n            CREATE TABLE IF NOT EXISTS delivered(chat INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY(chat,key));\n            CREATE TABLE IF NOT EXISTS checked_ads(\n                chat INTEGER NOT NULL, rules TEXT NOT NULL, key TEXT NOT NULL,\n                PRIMARY KEY(chat,rules,key)\n            );\n            CREATE TABLE IF NOT EXISTS delivered_sellers(\n                chat INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY(chat,key)\n            );\n            CREATE TABLE IF NOT EXISTS authorized(chat INTEGER PRIMARY KEY);\n            CREATE TABLE IF NOT EXISTS revoked(chat INTEGER PRIMARY KEY);\n            CREATE TABLE IF NOT EXISTS subscriptions(chat INTEGER PRIMARY KEY, until REAL NOT NULL);\n            CREATE TABLE IF NOT EXISTS subscriptions_test(chat INTEGER PRIMARY KEY, until REAL NOT NULL);\n            CREATE TABLE IF NOT EXISTS subscription_events(id TEXT PRIMARY KEY, chat INTEGER NOT NULL, hours REAL NOT NULL, actor INTEGER NOT NULL, created REAL NOT NULL);\n            CREATE TABLE IF NOT EXISTS payment_orders(\n                id TEXT PRIMARY KEY, chat INTEGER NOT NULL, plan TEXT NOT NULL, hours INTEGER NOT NULL,\n                amount TEXT NOT NULL, currency TEXT NOT NULL, invoice TEXT NOT NULL DEFAULT '',\n                link TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', applied INTEGER NOT NULL DEFAULT 0,\n                created REAL NOT NULL, checked REAL NOT NULL DEFAULT 0, network TEXT NOT NULL\n            );\n            CREATE TABLE IF NOT EXISTS saved_searches(\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                chat INTEGER NOT NULL,\n                name TEXT NOT NULL,\n                config TEXT NOT NULL,\n                created REAL NOT NULL,\n                UNIQUE(chat, name)\n            );\n        ")
+        self.db.execute('''CREATE TABLE IF NOT EXISTS scan_pages(
+            chat INTEGER, source TEXT, signature TEXT, url TEXT, idx INTEGER,
+            deep INTEGER, updated REAL, PRIMARY KEY(chat,source))''')
         columns = {row['name'] for row in self.db.execute('PRAGMA table_info(users)')}
         if 'disabled_countries' not in columns:
             self.db.execute("ALTER TABLE users ADD COLUMN disabled_countries TEXT NOT NULL DEFAULT '[]'")
@@ -1323,28 +1332,72 @@ class Service:
 
     async def fetch_public_page(self, url):
         url = public_browser_url(url)
+        host = urlsplit(url).hostname
         async with self.browser_lock:
-            page = None
-            try:
-                async with asyncio.timeout(55):
-                    context, _ = await self.public_browser.get_page()
-                    page = await context.new_page()
-                    page.set_default_timeout(12000)
-                    await self.reader.throttle()
-                    return await read_rendered_document(page, self.reader, url)
-            except (SourceError, ValueError):
-                raise
-            except TimeoutError:
-                raise SourceError('Chrome не успел загрузить страницу.', reason='browser_timeout') from None
-            except Exception as exc:
-                code = str(exc)
-                reason = 'proxy_connection' if any((marker in code for marker in ('ERR_PROXY_CONNECTION_FAILED', 'ERR_TUNNEL_CONNECTION_FAILED', 'ERR_INVALID_AUTH_CREDENTIALS', 'ERR_PROXY_AUTH_UNSUPPORTED'))) else 'browser_network'
-                log.warning('[parser_browser] host=%s error=%s reason=%s', urlsplit(url).hostname, type(exc).__name__, reason)
-                raise SourceError('Не удалось загрузить страницу в Chrome.', reason=reason) from None
-            finally:
-                if page is not None:
-                    with suppress(Exception):
-                        await page.close()
+            for attempt in (1, 2):
+                page = None
+                reset = False
+                stage = 'context'
+                try:
+                    async with asyncio.timeout(55):
+                        context, _ = await self.public_browser.get_page()
+                        stage = 'tab'
+                        page = await context.new_page()
+                        page.set_default_timeout(12000)
+                        await self.reader.throttle()
+                        stage = 'document'
+                        return await read_rendered_document(page, self.reader, url)
+                except (SourceError, ValueError):
+                    raise
+                except Exception as exc:
+                    # Only log fixed codes. Playwright messages can include credentials.
+                    detail = str(exc)
+                    match = re.search(r'\bERR_[A-Z0-9_]{1,60}\b', detail)
+                    code = match[0] if match else type(exc).__name__
+                    crashed = any(x in detail.lower() for x in (
+                        'target page, context or browser has been closed', 'browser has disconnected',
+                        'page crashed', 'browser closed', 'connection closed while reading'))
+                    timeout = isinstance(exc, TimeoutError) or code == 'TimeoutError'
+                    proxy = code in {'ERR_PROXY_CONNECTION_FAILED', 'ERR_TUNNEL_CONNECTION_FAILED',
+                                     'ERR_INVALID_AUTH_CREDENTIALS', 'ERR_PROXY_AUTH_UNSUPPORTED'}
+                    reset = crashed or timeout
+                    retry = reset or code in {'ERR_CONNECTION_RESET', 'ERR_CONNECTION_CLOSED',
+                        'ERR_NETWORK_CHANGED', 'ERR_TIMED_OUT', 'ERR_CONNECTION_TIMED_OUT',
+                        'ERR_EMPTY_RESPONSE', 'ERR_HTTP2_PROTOCOL_ERROR', 'ERR_CONNECTION_ABORTED'}
+                    reason = 'proxy_connection' if proxy else 'browser_timeout' if timeout else 'browser_network'
+                    log.warning('[parser_browser] host=%s stage=%s attempt=%s code=%s reason=%s reset=%s',
+                                host, stage, attempt, code, reason, reset)
+                    if proxy or not retry or attempt == 2:
+                        raise SourceError('Ошибка загрузки в Chrome.', reason=reason) from None
+                finally:
+                    if page is not None:
+                        try:
+                            async with asyncio.timeout(TAB_CLOSE_TIMEOUT):
+                                await page.close()
+                        except Exception as exc:
+                            reset = True
+                            log.warning('[parser_browser] stage=close error=%s', type(exc).__name__)
+                    if reset:
+                        try:
+                            async with asyncio.timeout(25):
+                                await self.public_browser.close()
+                        except Exception as exc:
+                            log.warning('[parser_browser] stage=reset error=%s', type(exc).__name__)
+                await asyncio.sleep(1)
+
+    def pending_pages(self, chat):
+        state = self.state(chat)
+        sources = active_sources(state)
+        signature = rules_key(state['rules'])
+        rows = self.db.execute('SELECT * FROM scan_pages WHERE chat=? AND signature=? AND updated>?',
+                               (chat, signature, time.time() - 86400))
+        return {r['source']: r for r in rows if r['source'] in sources and
+                0 <= r['idx'] < MAX_PAGES and urlsplit(r['url']).hostname == urlsplit(r['source']).hostname}
+
+    def checkpoint(self, chat, source, signature, url, idx, deep):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO scan_pages VALUES (?,?,?,?,?,?,?)',
+                            (chat, source, signature, safe_url(url), idx, int(deep), time.time()))
 
     async def change_proxy(self, action, value=''):
         changed = await self.reader.configure_proxies(action, value)
@@ -1390,9 +1443,12 @@ class Service:
         await self.cancel_scan(chat)
 
     def state(self, chat):
-        with self.db:
-            self.db.execute('INSERT OR IGNORE INTO users(chat) VALUES (?)', (chat,))
-        row = dict(self.db.execute('SELECT * FROM users WHERE chat=?', (chat,)).fetchone())
+        found = self.db.execute('SELECT * FROM users WHERE chat=?', (chat,)).fetchone()
+        if found is None:
+            with self.db:
+                self.db.execute('INSERT OR IGNORE INTO users(chat) VALUES (?)', (chat,))
+            found = self.db.execute('SELECT * FROM users WHERE chat=?', (chat,)).fetchone()
+        row = dict(found)
         try:
             urls = json.loads(row.get('urls', '[]'))
             row['urls'] = [u for u in urls if isinstance(u, str)] if isinstance(urls, list) else []
@@ -1432,13 +1488,13 @@ class Service:
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO checked_ads VALUES (?,?,?)', (chat, signature, key))
 
-    def trigger(self, chat, deep=False):
+    def trigger(self, chat, deep=False, resume=False):
         if self.closing or not self.permitted(chat) or (not active_sources(self.state(chat))):
             return False
         if chat in self.tasks and (not self.tasks[chat].done()):
             return False
         self.save(chat, next_check=time.time() + self.state(chat)['minutes'] * 60)
-        self.tasks[chat] = asyncio.create_task(self.scan(chat, deep=deep))
+        self.tasks[chat] = asyncio.create_task(self.scan(chat, deep=deep, resume=resume))
         return True
 
     async def tick(self, context):
@@ -1456,6 +1512,9 @@ class Service:
         buttons = [[InlineKeyboardButton('🔗 Ссылка на товар', url=ad['url'])]]
         if ad.get('seller_url'):
             buttons.append([InlineKeyboardButton('👤 Профиль продавца', url=ad['seller_url'])])
+        if chat==ADMIN_ID:
+            token=photo_link(self.db,ad)
+            buttons.append([InlineKeyboardButton('📷 Добавить фото',callback_data='pic:add:'+token),InlineKeyboardButton('🗂 Черновик',callback_data='pic:view:'+token)])
         markup = InlineKeyboardMarkup(buttons)
         text = card(ad)
         size = len(BeautifulSoup(text, 'html.parser').get_text().encode('utf-16-le')) // 2
@@ -1474,14 +1533,18 @@ class Service:
         while True:
             await asyncio.sleep(20)
             text = f"⏳ Проверка продолжается…\nСтраниц: {stats['pages']}\nПроверено объявлений: {stats['checked']}\nОтправлено: {stats['sent']}\nУже отправлялись: {stats['duplicates']}\nПроверены ранее: {stats['previously_checked']}\nПовторы продавцов: {stats['seller_duplicates']}\nОтсеяно: {stats['filtered']}\nОшибок: {stats['errors']}\n\nИтоговый отчёт появится после завершения.\nОстановка: /pause"
+            if stats['page_number']:
+                text += f"\n{COUNTRY_LABELS.get(stats['country'], '')} · Страница {stats['page_number']}/{MAX_PAGES}"
+            text += datetime.now(DISPLAY_TZ).strftime('\nОбновлено в %H:%M:%S %Z')
             if text != previous:
                 try:
-                    await telegram_call(message.edit_text, text=text)
+                    async with asyncio.timeout(12):
+                        await telegram_call(message.edit_text, text=text)
                     previous = text
-                except TelegramError:
+                except (TelegramError, TimeoutError):
                     log.warning('[scan_progress] Не удалось обновить прогресс')
 
-    async def scan(self, chat, deep=False):
+    async def scan(self, chat, deep=False, resume=False):
         stats, warnings, seen = (Counter(), {}, set())
         failure_reasons = []
         outcome, started, stop = ('complete', time.monotonic(), False)
@@ -1494,7 +1557,18 @@ class Service:
                 progress_task = asyncio.create_task(self.live_progress(progress_message, stats))
             async with self.lock:
                 self.reader.browser_failures = 0
-                for source in active_sources(self.state(chat)):
+                initial = self.state(chat)
+                sources = active_sources(initial)
+                pending = self.pending_pages(chat) if resume else {}
+                if not resume:
+                    with self.db:
+                        self.db.execute('DELETE FROM scan_pages WHERE chat=?', (chat,))
+                        for src in sources:
+                            with suppress(ValueError):
+                                self.checkpoint(chat, src, rules_key(initial['rules']), recent_source(src), 0, deep)
+                for source in sources:
+                    if resume and source not in pending:
+                        continue
                     if not isinstance(source, str):
                         continue
                     try:
@@ -1509,7 +1583,15 @@ class Service:
                     known_pages = 0
                     scan_rules = self.state(chat)['rules']
                     signature = rules_key(scan_rules)
-                    for page_index in range(MAX_PAGES):
+                    if scan_rules != initial['rules']:
+                        outcome = 'partial'
+                        failure_reasons.append('Фильтры изменились. Начни новый поиск.')
+                        break
+                    start_index = 0
+                    if resume:
+                        row = pending[source]
+                        start_index, url, deep = row['idx'], safe_url(row['url']), bool(row['deep'])
+                    for page_index in range(start_index, MAX_PAGES):
                         if stop or source not in active_sources(self.state(chat)):
                             break
                         if not self.permitted(chat):
@@ -1519,8 +1601,15 @@ class Service:
                             warnings['Обнаружен повтор страницы категории.'] = True
                             break
                         pages_seen.add(url)
+                        self.checkpoint(chat, source, signature, url, page_index, deep)
+                        stats['page_number'] = page_index + 1
+                        stats['country'] = country_code(source)
                         try:
-                            raw, final = await self.reader.get(url)
+                            try:
+                                async with asyncio.timeout(110):
+                                    raw, final = await self.reader.get(url)
+                            except TimeoutError:
+                                raise SourceError('Время загрузки страницы истекло.', reason='network') from None
                             ads, next_url = await asyncio.to_thread(parse_category, raw, final)
                             stats['pages'] += 1
                         except RateLimit as exc:
@@ -1576,7 +1665,8 @@ class Service:
                                 continue
                             try:
                                 rules = scan_rules
-                                ad, warning = await self.reader.enrich(ad, rules=rules, seller_seen=lambda item: self.seller_seen(chat, item))
+                                async with asyncio.timeout(150):
+                                    ad, warning = await self.reader.enrich(ad, rules=rules, seller_seen=lambda item: self.seller_seen(chat, item))
                                 if self.state(chat)['rules'] != scan_rules:
                                     warnings['Фильтры изменены во время проверки. Запустите поиск заново.'] = True
                                     outcome, stop = ('partial', True)
@@ -1630,7 +1720,13 @@ class Service:
                                 warnings[f"Объявление {ad['id']}: ошибка обработки; подробности в логах Render."] = True
                                 log.exception('Ошибка обработки объявления %s', ad['id'])
                         known_pages = known_pages + 1 if page_known else 0
-                        if not deep and known_pages >= 2:
+                        if stop:
+                            break
+                        boundary = not deep and known_pages >= 2
+                        if boundary or not next_url or page_index + 1 == MAX_PAGES:
+                            with self.db:
+                                self.db.execute('DELETE FROM scan_pages WHERE chat=? AND source=?', (chat, source))
+                        if boundary:
                             stats['history_boundary'] += 1
                             break
                         if stop or not next_url:
@@ -1660,13 +1756,15 @@ class Service:
                 progress_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await progress_task
-            if outcome == 'complete' and warnings:
+            if outcome == 'complete' and (warnings or stats['errors']):
                 outcome = 'partial'
             if stats['errors'] and (not stats['pages']) and (outcome not in {'stopped'}):
                 outcome = 'error'
             for warning in warnings:
                 log.warning('[scan_detail] chat=%s %s', chat, error_text(warning))
             report = report_text(stats, time.monotonic() - started, outcome)
+            if self.pending_pages(chat):
+                report += '\n\n▶️ Продолжить с сохранённой страницы — /resume'
             if failure_reasons:
                 report += '\n\n<b>Причина:</b>\n' + '\n'.join((escape(reason) for reason in dict.fromkeys(failure_reasons)))[:1200]
             elif stats['errors'] and (not stats['pages']):
@@ -2494,6 +2592,7 @@ async def panel(update, context, screen='home', notice=''):
         keyboard = get_main_menu()
     if screen == 'home' and update.effective_user.id == ADMIN_ID:
         rows = list(keyboard.inline_keyboard)
+        rows.append([InlineKeyboardButton('📷 Мои черновики',callback_data='pic:home')])
         rows.append([InlineKeyboardButton('🌐 Прокси', callback_data='ui:proxies'), InlineKeyboardButton('👑 Пользователи', callback_data='ui:admin')])
         keyboard = InlineKeyboardMarkup(rows)
     if notice:
@@ -2562,6 +2661,80 @@ async def proxy_management_message(update, context):
     await message.reply_text('✅ Настройки прокси сохранены и применены без деплоя. Проверка: /testproxy. Список: /proxies.')
     return True
 
+def mobile_owner(update):
+    return bool(update.effective_user and update.effective_chat and
+                update.effective_chat.type=='private' and
+                update.effective_user.id==update.effective_chat.id==ADMIN_ID)
+
+def photo_link(db,ad):
+    url=safe_url(ad['url'])
+    token=hashlib.sha256(url.encode()).hexdigest()[:20]
+    with db:
+        db.execute('INSERT OR IGNORE INTO mobile_items VALUES(?,?,?,?)',
+                   (ADMIN_ID,token,url,str(ad['title'])[:90]))
+    return token
+
+def mobile_buttons(row):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton('↗ Открыть объявление',url=row['url'])],
+        [InlineKeyboardButton('💬 Мои чаты',url='https://my.opensooq.com/chats')],
+        [InlineKeyboardButton('📷 Добавить фото',callback_data='pic:add:'+row['token']),
+         InlineKeyboardButton('🗂 Посмотреть',callback_data='pic:view:'+row['token'])],
+        [InlineKeyboardButton('Удалить черновик',callback_data='pic:clear:'+row['token'])]])
+
+async def mobile_menu(update,context,data):
+    if not mobile_owner(update):
+        return
+    db=context.application.bot_data['service'].db
+    msg=update.effective_message
+    context.user_data.pop('image_prompt',None)
+    if data=='pic:home':
+        rows=db.execute('SELECT i.*,count(*) AS n FROM mobile_items i JOIN mobile_photos p USING(owner,token) WHERE owner=? GROUP BY token ORDER BY max(p.rowid) DESC LIMIT 10',(ADMIN_ID,))
+        keys=[[InlineKeyboardButton(f"📷 {r['n']} · {r['title'][:40]}",callback_data='pic:view:'+r['token'])] for r in rows]
+        keys.append([InlineKeyboardButton('↗ OpenSooq · Мои чаты',url='https://my.opensooq.com/chats')])
+        await msg.reply_text('📱 Личные черновики · последние 10\n\nДобавь фото через карточку товара. Вход и отправка — в OpenSooq. Пароли и коды сюда не присылай.',reply_markup=InlineKeyboardMarkup(keys))
+        return
+    _,action,token=data.split(':',2)
+    row=db.execute('SELECT * FROM mobile_items WHERE owner=? AND token=?',(ADMIN_ID,token)).fetchone()
+    if not row:
+        await msg.reply_text('Карточка недоступна.')
+        return
+    if action=='add':
+        prompt=await msg.reply_text('📷 '+row['title']+'\nОтветь на это сообщение фотографией в течение 10 минут. Можно добавить до 5 фото. /cancel — отменить.')
+        context.user_data['image_prompt']=(token,prompt.message_id,time.time()+600)
+    elif action=='view':
+        photos=db.execute('SELECT file FROM mobile_photos WHERE owner=? AND token=? ORDER BY rowid',(ADMIN_ID,token)).fetchall()
+        for photo in photos:
+            await msg.reply_photo(photo=photo[0])
+        await msg.reply_text(f"{row['title']}\nФото в черновике — {len(photos)}/5. Продавцу ничего не отправлено.",reply_markup=mobile_buttons(row))
+    elif action=='clear':
+        await msg.reply_text('Удалить ссылки на все фото из черновика «'+row['title']+'»?',reply_markup=ui_keyboard([[('Да, удалить','pic:delete:'+token),('Отмена','pic:home')]]))
+    elif action=='delete':
+        with db:
+            db.execute('DELETE FROM mobile_photos WHERE owner=? AND token=?',(ADMIN_ID,token))
+        await msg.reply_text('Черновик очищен. Копии в Telegram и резервных копиях базы могут сохраниться.')
+
+async def mobile_photo(update,context):
+    if not mobile_owner(update):
+        return
+    msg=update.effective_message
+    form=context.user_data.get('image_prompt')
+    if not form or form[2]<time.time() or not msg.reply_to_message or msg.reply_to_message.message_id!=form[1]:
+        await msg.reply_text('Фото не добавлено. Нажми «Добавить фото» под товаром и отправь фото ответом на запрос.')
+        return
+    token=form[0]
+    db=context.application.bot_data['service'].db
+    row=db.execute('SELECT * FROM mobile_items WHERE owner=? AND token=?',(ADMIN_ID,token)).fetchone()
+    if not row:
+        return
+    n=db.execute('SELECT count(*) FROM mobile_photos WHERE owner=? AND token=?',(ADMIN_ID,token)).fetchone()[0]
+    if n>=5:
+        await msg.reply_text('В этом черновике уже 5 фото.')
+        return
+    with db:
+        changed=db.execute('INSERT OR IGNORE INTO mobile_photos VALUES(?,?,?,?)',(ADMIN_ID,token,msg.photo[-1].file_unique_id,msg.photo[-1].file_id)).rowcount
+    await msg.reply_text(f"📷 {row['title']} · {n+changed}/5\nФото в черновике. Для отправки выбери его в приложении OpenSooq.",reply_markup=mobile_buttons(row))
+
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message, user, chat = (update.effective_message, update.effective_user, update.effective_chat)
     service = context.application.bot_data['service']
@@ -2570,11 +2743,23 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await proxy_management_message(update, context):
         return
     command = message.text.strip().split(maxsplit=1)[0].split('@')[0].lower() if message.text.strip() else ''
+    if command in ('/cancel','/start'):
+        context.user_data.pop('image_prompt',None)
+    if command in ('/photos','/account','/dialogs') and mobile_owner(update):
+        await mobile_menu(update,context,'pic:home')
+        return
     if command in {'/account', '/account_off', '/account_diag', '/account_end', '/dialogs', '/dialog', '/chatstatus', '/stopdialogs', '/phrases'}:
         await message.reply_text('Открыть меню — /start. Начать поиск — /check.')
         return
+    if command == '/resume' and service.permitted(user.id):
+        context.user_data.pop('panel_form', None)
+        if not service.pending_pages(chat.id):
+            await message.reply_text('Нет незавершённого поиска за последние сутки с этими настройками. Новый поиск — /check.')
+        elif not service.trigger(chat.id, resume=True):
+            await message.reply_text('Поиск уже выполняется или приостановлен.')
+        return
     if command == '/version':
-        await message.reply_text('Версия v39-r5 · загрузка HTTP с резервным Chrome.')
+        await message.reply_text('Версия v43-mobile · загрузка HTTP с резервным Chrome.')
         return
     if not service.permitted(user.id):
         await handle_commands(update, context)
@@ -2703,6 +2888,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop('panel_form', None)
     data, state = (query.data or '', service.state(chat.id))
     try:
+        if data.startswith('pic:'):
+            await mobile_menu(update,context,data)
+            return
         if data == 'ui:proxies':
             if user.id != ADMIN_ID:
                 await query.message.reply_text('Управление прокси доступно только владельцу.')
@@ -2910,7 +3098,7 @@ class HealthServer:
         from aiohttp import web
 
         async def health(request):
-            return web.json_response({'status': 'ok', 'version': 'parser-v39'})
+            return web.json_response({'status': 'ok', 'version': 'parser-v43-mobile'})
         app = web.Application()
         app.router.add_get('/healthz', health)
         app.router.add_get('/', health)
@@ -2923,23 +3111,63 @@ class HealthServer:
             await self.runner.cleanup()
             self.runner = None
 
+def daily_backup(database):
+    """Consistent local SQLite snapshots, including committed WAL changes."""
+    path = Path(database).resolve()
+    if not path.is_file():
+        return
+    folder = path.parent / 'backups'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    name = path.name + '.' + datetime.now(DISPLAY_TZ).strftime('%Y%m%d') + '.bak'
+    target = folder / name
+    if target.exists():
+        return
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        copy = Path(temp) / 'snapshot'
+        copy.touch(mode=0o600)
+        src = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)
+        try:
+            dst = sqlite3.connect(copy)
+            try:
+                deadline = time.monotonic() + 60
+                def check_time(*args):
+                    if time.monotonic() > deadline:
+                        raise TimeoutError()
+                src.backup(dst, pages=128, progress=check_time)
+                if dst.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                    raise sqlite3.DatabaseError('backup failed')
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        os.replace(copy, target)
+    pattern = re.compile(re.escape(path.name) + r'\.\d{8}\.bak')
+    for old in sorted(f for f in folder.iterdir() if pattern.fullmatch(f.name))[:-3]:
+        old.unlink()
+
 def build_app(token, allowed, database):
 
     async def setup(app):
         service = Service(app.bot, allowed, database)
         app.bot_data['service'] = service
-        log.info('[startup] parser-v39 database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
+        log.info('[startup] parser-v43-mobile database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
         if os.getenv('PORT'):
             server = HealthServer()
             await server.start(int(os.environ['PORT']))
             app.bot_data['health_server'] = server
         if app.job_queue is None:
             raise RuntimeError('Установите python-telegram-bot[job-queue].')
+        async def snapshot(context):
+            try:
+                await asyncio.to_thread(daily_backup, database)
+            except Exception as exc:
+                log.warning('[backup] error=%s', type(exc).__name__)
+        app.job_queue.run_repeating(snapshot, interval=3600, first=60)
         app.job_queue.run_repeating(service.tick, interval=15, first=5)
-        commands = [BotCommand('start', 'Меню'), BotCommand('check', 'Найти объявления'), BotCommand('pause', 'Остановить поиск'), BotCommand('status', 'Результаты'), BotCommand('testsource', 'Проверить выдачу'), BotCommand('saved', 'Мои поиски'), BotCommand('version', 'Версия парсера'), BotCommand('help', 'Справка'), BotCommand('id', 'Мой ID')]
+        commands = [BotCommand('start', 'Меню'), BotCommand('check', 'Найти объявления'), BotCommand('resume', 'Продолжить поиск'), BotCommand('pause', 'Остановить поиск'), BotCommand('status', 'Результаты'), BotCommand('testsource', 'Проверить выдачу'), BotCommand('saved', 'Мои поиски'), BotCommand('version', 'Версия парсера'), BotCommand('help', 'Справка'), BotCommand('id', 'Мой ID')]
         try:
             await app.bot.set_my_commands(commands)
-            await app.bot.set_my_commands(commands + [BotCommand('proxies', 'Прокси'), BotCommand('newproxy', 'Сменить основной прокси'), BotCommand('addproxy', 'Добавить резервный'), BotCommand('nextproxy', 'Переключить прокси'), BotCommand('users', 'Пользователи')], scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+            await app.bot.set_my_commands(commands + [BotCommand('photos','Мои черновики'),BotCommand('proxies', 'Прокси'), BotCommand('newproxy', 'Сменить основной прокси'), BotCommand('addproxy', 'Добавить резервный'), BotCommand('nextproxy', 'Переключить прокси'), BotCommand('users', 'Пользователи')], scope=BotCommandScopeChat(chat_id=ADMIN_ID))
         except TelegramError as exc:
             log.warning('[startup_commands] %s', error_text(exc))
 
@@ -2955,6 +3183,7 @@ def build_app(token, allowed, database):
         error = context.error
         log.error('Ошибка обработчика: %s', type(error).__name__, exc_info=(type(error), error, error.__traceback__))
     app = Application.builder().token(token).concurrent_updates(False).post_init(setup).post_stop(cleanup).post_shutdown(cleanup).build()
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, mobile_photo))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT, handle))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_error_handler(on_error)
@@ -3031,7 +3260,7 @@ def main():
     if not token:
         raise SystemExit('Задайте BOT_TOKEN в Environment на Render.')
     allowed = {ADMIN_ID} | {int(v.strip()) for v in os.getenv('ALLOWED_TELEGRAM_IDS', '').split(',') if v.strip()}
-    log.info('[boot_v39_parser_only] Создание Telegram Application')
+    log.info('[boot_v40] Создание Telegram Application')
     app = build_app(token, allowed, DATABASE)
     try:
         app.run_polling(allowed_updates=['message', 'callback_query'], bootstrap_retries=3)
