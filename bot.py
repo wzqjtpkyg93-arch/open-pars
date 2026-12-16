@@ -1305,6 +1305,7 @@ class Service:
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS mobile_items(owner INTEGER,token TEXT,url TEXT,title TEXT,PRIMARY KEY(owner,token));
         CREATE TABLE IF NOT EXISTS mobile_photos(owner INTEGER,token TEXT,uid TEXT,file TEXT,PRIMARY KEY(owner,token,uid));
+        CREATE TABLE IF NOT EXISTS iphone_contacts(owner INTEGER,token TEXT,seller TEXT,PRIMARY KEY(owner,token));
         """)
         self.db.executescript("\n            PRAGMA journal_mode=WAL;\n            CREATE TABLE IF NOT EXISTS users(chat INTEGER PRIMARY KEY, urls TEXT NOT NULL DEFAULT '[]', rules TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 0, minutes INTEGER NOT NULL DEFAULT 15, next_check REAL NOT NULL DEFAULT 0, last TEXT NOT NULL DEFAULT '');\n            CREATE TABLE IF NOT EXISTS delivered(chat INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY(chat,key));\n            CREATE TABLE IF NOT EXISTS checked_ads(\n                chat INTEGER NOT NULL, rules TEXT NOT NULL, key TEXT NOT NULL,\n                PRIMARY KEY(chat,rules,key)\n            );\n            CREATE TABLE IF NOT EXISTS delivered_sellers(\n                chat INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY(chat,key)\n            );\n            CREATE TABLE IF NOT EXISTS authorized(chat INTEGER PRIMARY KEY);\n            CREATE TABLE IF NOT EXISTS revoked(chat INTEGER PRIMARY KEY);\n            CREATE TABLE IF NOT EXISTS subscriptions(chat INTEGER PRIMARY KEY, until REAL NOT NULL);\n            CREATE TABLE IF NOT EXISTS subscriptions_test(chat INTEGER PRIMARY KEY, until REAL NOT NULL);\n            CREATE TABLE IF NOT EXISTS subscription_events(id TEXT PRIMARY KEY, chat INTEGER NOT NULL, hours REAL NOT NULL, actor INTEGER NOT NULL, created REAL NOT NULL);\n            CREATE TABLE IF NOT EXISTS payment_orders(\n                id TEXT PRIMARY KEY, chat INTEGER NOT NULL, plan TEXT NOT NULL, hours INTEGER NOT NULL,\n                amount TEXT NOT NULL, currency TEXT NOT NULL, invoice TEXT NOT NULL DEFAULT '',\n                link TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', applied INTEGER NOT NULL DEFAULT 0,\n                created REAL NOT NULL, checked REAL NOT NULL DEFAULT 0, network TEXT NOT NULL\n            );\n            CREATE TABLE IF NOT EXISTS saved_searches(\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                chat INTEGER NOT NULL,\n                name TEXT NOT NULL,\n                config TEXT NOT NULL,\n                created REAL NOT NULL,\n                UNIQUE(chat, name)\n            );\n        ")
         self.db.execute('''CREATE TABLE IF NOT EXISTS scan_pages(
@@ -1514,7 +1515,7 @@ class Service:
             buttons.append([InlineKeyboardButton('👤 Профиль продавца', url=ad['seller_url'])])
         if chat==ADMIN_ID:
             token=photo_link(self.db,ad)
-            buttons.append([InlineKeyboardButton('📷 Добавить фото',callback_data='pic:add:'+token),InlineKeyboardButton('🗂 Черновик',callback_data='pic:view:'+token)])
+            buttons.extend([[contact_button(token)],[InlineKeyboardButton('📷 Добавить фото',callback_data='pic:add:'+token)],[InlineKeyboardButton('🗂 Черновик',callback_data='pic:view:'+token)]])
         markup = InlineKeyboardMarkup(buttons)
         text = card(ad)
         size = len(BeautifulSoup(text, 'html.parser').get_text().encode('utf-16-le')) // 2
@@ -2592,7 +2593,6 @@ async def panel(update, context, screen='home', notice=''):
         keyboard = get_main_menu()
     if screen == 'home' and update.effective_user.id == ADMIN_ID:
         rows = list(keyboard.inline_keyboard)
-        rows.append([InlineKeyboardButton('📷 Мои черновики',callback_data='pic:home')])
         rows.append([InlineKeyboardButton('🌐 Прокси', callback_data='ui:proxies'), InlineKeyboardButton('👑 Пользователи', callback_data='ui:admin')])
         keyboard = InlineKeyboardMarkup(rows)
     if notice:
@@ -2661,26 +2661,59 @@ async def proxy_management_message(update, context):
     await message.reply_text('✅ Настройки прокси сохранены и применены без деплоя. Проверка: /testproxy. Список: /proxies.')
     return True
 
-def mobile_owner(update):
-    return bool(update.effective_user and update.effective_chat and
-                update.effective_chat.type=='private' and
-                update.effective_user.id==update.effective_chat.id==ADMIN_ID)
+FIRST_MESSAGE = 'Hii I’m interested in this item. Is it still available?'
+IPHONE_JS = r"""(async()=>{
+ const u=new URL(location.href), t=new URLSearchParams(u.hash.slice(1));
+ const ad=u.pathname.match(/^\/(en|ar)\/(search|lists)\/(\d+)(\/|$)/);
+ if(!/^https:\/\/(kw|ae|sa|jo|bh)\.opensooq\.com$/.test(u.origin)||!ad||ad[3]!==t.get("hello"))return "Открой ссылку из ParsSTAFF в Safari.";
+ const key="parsStaff.first."+ad[3],text="Hii I’m interested in this item. Is it still available?";
+ const visible=e=>e.getClientRects().length&&getComputedStyle(e).visibility==="visible";
+ const one=a=>a.length===1?a[0]:null;
+ const box=()=>one([...document.querySelectorAll('textarea[placeholder="Message..."],input[placeholder="Message..."]')].filter(visible));
+ const btn=()=>one([...document.querySelectorAll("button")].filter(b=>visible(b)&&(b.innerText||b.getAttribute("aria-label")||"").trim()==="Send Message"));
+ const seller=()=>[...document.links].some(a=>a.origin===u.origin&&/^\/(en|ar)\/mid\//.test(a.pathname)&&a.pathname.replace(/\/$/,"")===t.get("seller"));
+ const f=box(),b=btn();
+ const ok=()=>location.href===u.href&&seller()&&f&&b&&box()===f&&btn()===b&&f.form===b.form&&!f.disabled&&!f.readOnly&&!localStorage.getItem(key)&&!document.querySelector('dialog[open],[aria-modal="true"]');
+ if(!ok()||f.value)return "Остановлено. Проверь продавца, форму и историю отправок.";
+ const proto=f.tagName==="TEXTAREA"?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+ Object.getOwnPropertyDescriptor(proto,"value").set.call(f,text);
+ f.dispatchEvent(new Event("input",{bubbles:true}));
+ await new Promise(resolve=>setTimeout(resolve,300));
+ if(!ok()||f.value!==text||b.disabled||b.getAttribute("aria-disabled")==="true")return "Отправка остановлена.";
+ localStorage.setItem(key,"attempted");
+ b.click();
+ return "Нажата кнопка отправки. Проверь чат OpenSooq.";
+})().then(completion,()=>completion("Проверь чат перед повтором."));"""
+
+async def iphone_setup(msg):
+    await msg.reply_text("📱 Настройка iPhone\n\n1. В Safari войди на сайт OpenSooq и выбери английский язык. Пароль вводи только на сайте.\n2. Создай в «Командах» команду «Отправить приветствие». Включи показ в меню «Поделиться», вход — веб-страницы Safari.\n3. Добавь «Выполнить JavaScript на веб-странице», выбери вход команды. Вставь вместо примера код из следующего сообщения. Добавь «Показать результат». При необходимости разреши запуск скриптов в настройках «Команд».\n4. Выбери «Связаться с продавцом» под товаром. Открой ссылку в Safari. Проверь товар и историю чата. Нажатие «Поделиться» → «Отправить приветствие» запускает реальную отправку.")
+    await msg.reply_text('<pre>'+escape(IPHONE_JS)+'</pre>',parse_mode='HTML')
+
+def mobile_owner(u):
+    return bool(u.effective_user and u.effective_chat and u.effective_chat.type=='private' and u.effective_user.id==u.effective_chat.id==ADMIN_ID)
 
 def photo_link(db,ad):
     url=safe_url(ad['url'])
     token=hashlib.sha256(url.encode()).hexdigest()[:20]
     with db:
-        db.execute('INSERT OR IGNORE INTO mobile_items VALUES(?,?,?,?)',
-                   (ADMIN_ID,token,url,str(ad['title'])[:90]))
+        db.execute('INSERT OR IGNORE INTO mobile_items(owner,token,url,title) VALUES(?,?,?,?)',(ADMIN_ID,token,url,str(ad['title'])[:90]))
+        if ad.get('seller_url'):
+            with suppress(ValueError):
+                seller=urlsplit(safe_url(ad['seller_url'],url))
+                if seller.hostname==urlsplit(url).hostname and re.fullmatch(r'/(en|ar)/mid/[^/]+/?',seller.path):
+                    db.execute('INSERT OR IGNORE INTO iphone_contacts VALUES(?,?,?)',(ADMIN_ID,token,seller.path.rstrip('/')))
     return token
 
+def contact_button(token):
+    return InlineKeyboardButton('💬 Связаться с продавцом',callback_data='pic:contact:'+token)
+
 def mobile_buttons(row):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton('↗ Открыть объявление',url=row['url'])],
+    t=row['token']
+    return InlineKeyboardMarkup([[contact_button(t)],[InlineKeyboardButton('↗ Открыть объявление',url=row['url'])],
         [InlineKeyboardButton('💬 Мои чаты',url='https://my.opensooq.com/chats')],
-        [InlineKeyboardButton('📷 Добавить фото',callback_data='pic:add:'+row['token']),
-         InlineKeyboardButton('🗂 Посмотреть',callback_data='pic:view:'+row['token'])],
-        [InlineKeyboardButton('Удалить черновик',callback_data='pic:clear:'+row['token'])]])
+        [InlineKeyboardButton('📷 Добавить фото',callback_data='pic:add:'+t)],
+        [InlineKeyboardButton('🗂 Посмотреть',callback_data='pic:view:'+t)],
+        [InlineKeyboardButton('Удалить черновик',callback_data='pic:clear:'+t)]])
 
 async def mobile_menu(update,context,data):
     if not mobile_owner(update):
@@ -2692,48 +2725,66 @@ async def mobile_menu(update,context,data):
         rows=db.execute('SELECT i.*,count(*) AS n FROM mobile_items i JOIN mobile_photos p USING(owner,token) WHERE owner=? GROUP BY token ORDER BY max(p.rowid) DESC LIMIT 10',(ADMIN_ID,))
         keys=[[InlineKeyboardButton(f"📷 {r['n']} · {r['title'][:40]}",callback_data='pic:view:'+r['token'])] for r in rows]
         keys.append([InlineKeyboardButton('↗ OpenSooq · Мои чаты',url='https://my.opensooq.com/chats')])
-        await msg.reply_text('📱 Личные черновики · последние 10\n\nДобавь фото через карточку товара. Вход и отправка — в OpenSooq. Пароли и коды сюда не присылай.',reply_markup=InlineKeyboardMarkup(keys))
+        await msg.reply_text('📱 Личные черновики · последние 10',reply_markup=InlineKeyboardMarkup(keys))
         return
-    _,action,token=data.split(':',2)
-    row=db.execute('SELECT * FROM mobile_items WHERE owner=? AND token=?',(ADMIN_ID,token)).fetchone()
+    _,action,t=data.split(':',2)
+    args=(ADMIN_ID,t)
+    row=db.execute('SELECT * FROM mobile_items WHERE owner=? AND token=?',args).fetchone()
     if not row:
         await msg.reply_text('Карточка недоступна.')
         return
-    if action=='add':
-        prompt=await msg.reply_text('📷 '+row['title']+'\nОтветь на это сообщение фотографией в течение 10 минут. Можно добавить до 5 фото. /cancel — отменить.')
-        context.user_data['image_prompt']=(token,prompt.message_id,time.time()+600)
+    if action=='contact':
+        url=safe_url(row['url'])
+        ad=re.search(r'/(?:search|lists)/([0-9]+)(?:/|$)',urlsplit(url).path)
+        seller=db.execute('SELECT seller FROM iphone_contacts WHERE owner=? AND token=?',args).fetchone()
+        body=f"💬 <b>{escape(row['title'])}</b>\n\n<code>{escape(FIRST_MESSAGE)}</code>\n\n"
+        links=[[InlineKeyboardButton('↗ Открыть объявление',url=url)],[InlineKeyboardButton('📷 Добавить фото в черновик',callback_data='pic:add:'+t)]]
+        if ad and seller:
+            target=url+'#'+urlencode({'hello':ad[1],'seller':seller[0]})
+            links.insert(0,[InlineKeyboardButton('📱 Открыть для команды iPhone',url=target)])
+            body+='Открой ссылку для iPhone в Safari. Проверь товар, затем «Поделиться» → «Отправить приветствие». Настройка — /iphone.'
+        else:
+            body+='Для команды iPhone нужна новая карточка с профилем продавца. Можно скопировать текст и отправить вручную.'
+        copy=InlineKeyboardButton('📋 Скопировать текст',api_kwargs={'copy_text':{'text':FIRST_MESSAGE}})
+        try:
+            await msg.reply_text(body,parse_mode='HTML',reply_markup=InlineKeyboardMarkup([[copy],*links]))
+        except BadRequest:
+            await msg.reply_text(body,parse_mode='HTML',reply_markup=InlineKeyboardMarkup(links))
+    elif action=='add':
+        prompt=await msg.reply_text('📷 '+row['title']+'\nОтветь на это сообщение фотографией в течение 10 минут. До 5 фото. /cancel — отменить.')
+        context.user_data['image_prompt']=(t,prompt.message_id,time.time()+600)
     elif action=='view':
-        photos=db.execute('SELECT file FROM mobile_photos WHERE owner=? AND token=? ORDER BY rowid',(ADMIN_ID,token)).fetchall()
+        photos=db.execute('SELECT file FROM mobile_photos WHERE owner=? AND token=? ORDER BY rowid',args).fetchall()
         for photo in photos:
             await msg.reply_photo(photo=photo[0])
         await msg.reply_text(f"{row['title']}\nФото в черновике — {len(photos)}/5. Продавцу ничего не отправлено.",reply_markup=mobile_buttons(row))
     elif action=='clear':
-        await msg.reply_text('Удалить ссылки на все фото из черновика «'+row['title']+'»?',reply_markup=ui_keyboard([[('Да, удалить','pic:delete:'+token),('Отмена','pic:home')]]))
+        await msg.reply_text('Удалить фото из черновика?',reply_markup=ui_keyboard([[('Удалить','pic:delete:'+t),('Отмена','pic:view:'+t)]]))
     elif action=='delete':
         with db:
-            db.execute('DELETE FROM mobile_photos WHERE owner=? AND token=?',(ADMIN_ID,token))
-        await msg.reply_text('Черновик очищен. Копии в Telegram и резервных копиях базы могут сохраниться.')
+            db.execute('DELETE FROM mobile_photos WHERE owner=? AND token=?',args)
+        await msg.reply_text('Черновик очищен.')
 
 async def mobile_photo(update,context):
     if not mobile_owner(update):
         return
     msg=update.effective_message
-    form=context.user_data.get('image_prompt')
-    if not form or form[2]<time.time() or not msg.reply_to_message or msg.reply_to_message.message_id!=form[1]:
-        await msg.reply_text('Фото не добавлено. Нажми «Добавить фото» под товаром и отправь фото ответом на запрос.')
+    pending=context.user_data.get('image_prompt')
+    if not pending or pending[2]<time.time() or not msg.reply_to_message or msg.reply_to_message.message_id!=pending[1]:
+        await msg.reply_text('Нажми «Добавить фото» и ответь на запрос фотографией.')
         return
-    token=form[0]
     db=context.application.bot_data['service'].db
-    row=db.execute('SELECT * FROM mobile_items WHERE owner=? AND token=?',(ADMIN_ID,token)).fetchone()
+    args=(ADMIN_ID,pending[0])
+    row=db.execute('SELECT * FROM mobile_items WHERE owner=? AND token=?',args).fetchone()
     if not row:
         return
-    n=db.execute('SELECT count(*) FROM mobile_photos WHERE owner=? AND token=?',(ADMIN_ID,token)).fetchone()[0]
+    n=db.execute('SELECT count(*) FROM mobile_photos WHERE owner=? AND token=?',args).fetchone()[0]
     if n>=5:
-        await msg.reply_text('В этом черновике уже 5 фото.')
+        await msg.reply_text('В черновике уже 5 фото.')
         return
     with db:
-        changed=db.execute('INSERT OR IGNORE INTO mobile_photos VALUES(?,?,?,?)',(ADMIN_ID,token,msg.photo[-1].file_unique_id,msg.photo[-1].file_id)).rowcount
-    await msg.reply_text(f"📷 {row['title']} · {n+changed}/5\nФото в черновике. Для отправки выбери его в приложении OpenSooq.",reply_markup=mobile_buttons(row))
+        changed=db.execute('INSERT OR IGNORE INTO mobile_photos(owner,token,uid,file) VALUES(?,?,?,?)',args+(msg.photo[-1].file_unique_id,msg.photo[-1].file_id)).rowcount
+    await msg.reply_text(f"📷 {row['title']} · {n+changed}/5\nФото в черновике. Для отправки выбери его в OpenSooq.",reply_markup=mobile_buttons(row))
 
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message, user, chat = (update.effective_message, update.effective_user, update.effective_chat)
@@ -2745,7 +2796,10 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     command = message.text.strip().split(maxsplit=1)[0].split('@')[0].lower() if message.text.strip() else ''
     if command in ('/cancel','/start'):
         context.user_data.pop('image_prompt',None)
-    if command in ('/photos','/account','/dialogs') and mobile_owner(update):
+    if command in ('/account','/iphone') and mobile_owner(update):
+        await iphone_setup(message)
+        return
+    if command in ('/photos','/dialogs') and mobile_owner(update):
         await mobile_menu(update,context,'pic:home')
         return
     if command in {'/account', '/account_off', '/account_diag', '/account_end', '/dialogs', '/dialog', '/chatstatus', '/stopdialogs', '/phrases'}:
@@ -2759,7 +2813,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text('Поиск уже выполняется или приостановлен.')
         return
     if command == '/version':
-        await message.reply_text('Версия v43-mobile · загрузка HTTP с резервным Chrome.')
+        await message.reply_text('Версия v45-iphone-r1 · загрузка HTTP с резервным Chrome.')
         return
     if not service.permitted(user.id):
         await handle_commands(update, context)
@@ -3098,7 +3152,7 @@ class HealthServer:
         from aiohttp import web
 
         async def health(request):
-            return web.json_response({'status': 'ok', 'version': 'parser-v43-mobile'})
+            return web.json_response({'status': 'ok', 'version': 'parser-v45-iphone-r1'})
         app = web.Application()
         app.router.add_get('/healthz', health)
         app.router.add_get('/', health)
@@ -3150,7 +3204,7 @@ def build_app(token, allowed, database):
     async def setup(app):
         service = Service(app.bot, allowed, database)
         app.bot_data['service'] = service
-        log.info('[startup] parser-v43-mobile database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
+        log.info('[startup] parser-v45-iphone-r1 database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
         if os.getenv('PORT'):
             server = HealthServer()
             await server.start(int(os.environ['PORT']))
@@ -3167,7 +3221,7 @@ def build_app(token, allowed, database):
         commands = [BotCommand('start', 'Меню'), BotCommand('check', 'Найти объявления'), BotCommand('resume', 'Продолжить поиск'), BotCommand('pause', 'Остановить поиск'), BotCommand('status', 'Результаты'), BotCommand('testsource', 'Проверить выдачу'), BotCommand('saved', 'Мои поиски'), BotCommand('version', 'Версия парсера'), BotCommand('help', 'Справка'), BotCommand('id', 'Мой ID')]
         try:
             await app.bot.set_my_commands(commands)
-            await app.bot.set_my_commands(commands + [BotCommand('photos','Мои черновики'),BotCommand('proxies', 'Прокси'), BotCommand('newproxy', 'Сменить основной прокси'), BotCommand('addproxy', 'Добавить резервный'), BotCommand('nextproxy', 'Переключить прокси'), BotCommand('users', 'Пользователи')], scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+            await app.bot.set_my_commands(commands + [BotCommand('proxies', 'Прокси'), BotCommand('newproxy', 'Сменить основной прокси'), BotCommand('addproxy', 'Добавить резервный'), BotCommand('nextproxy', 'Переключить прокси'), BotCommand('users', 'Пользователи')], scope=BotCommandScopeChat(chat_id=ADMIN_ID))
         except TelegramError as exc:
             log.warning('[startup_commands] %s', error_text(exc))
 
