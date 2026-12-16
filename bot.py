@@ -1325,6 +1325,8 @@ class Service:
         self.reader, self.tasks, self.lock = (Reader(), {}, asyncio.Lock())
         self.reader.on_proxy_switch = self.notify_proxy_switch
         self.closing = False
+        self.account_browser = PersistentOpenSooqBrowser()
+        self.account_login = AccountLogin(self)
         self.public_browser = PublicChromeBrowser()
         self.browser_lock = asyncio.Lock()
         self.reader.browser_fetch = self.fetch_public_page
@@ -1518,6 +1520,8 @@ class Service:
             buttons.extend([[contact_button(token)],[InlineKeyboardButton('📷 Добавить фото',callback_data='pic:add:'+token)],[InlineKeyboardButton('🗂 Черновик',callback_data='pic:view:'+token)]])
         markup = InlineKeyboardMarkup(buttons)
         text = card(ad)
+        if chat==ADMIN_ID:
+            text += '\n\n💬 Кнопка связи сразу отправит\n'+escape(FIRST_MESSAGE)
         size = len(BeautifulSoup(text, 'html.parser').get_text().encode('utf-16-le')) // 2
         if ad.get('images'):
             try:
@@ -1790,6 +1794,8 @@ class Service:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
+            await self.account_login.close()
+            await self.account_browser.close()
             await self.reader.close()
             async with self.browser_lock:
                 await self.public_browser.close()
@@ -2662,32 +2668,627 @@ async def proxy_management_message(update, context):
     return True
 
 FIRST_MESSAGE = 'Hii I’m interested in this item. Is it still available?'
-IPHONE_JS = r"""(async()=>{
- const u=new URL(location.href), t=new URLSearchParams(u.hash.slice(1));
- const ad=u.pathname.match(/^\/(en|ar)\/(search|lists)\/(\d+)(\/|$)/);
- if(!/^https:\/\/(kw|ae|sa|jo|bh)\.opensooq\.com$/.test(u.origin)||!ad||ad[3]!==t.get("hello"))return "Открой ссылку из ParsSTAFF в Safari.";
- const key="parsStaff.first."+ad[3],text="Hii I’m interested in this item. Is it still available?";
- const visible=e=>e.getClientRects().length&&getComputedStyle(e).visibility==="visible";
- const one=a=>a.length===1?a[0]:null;
- const box=()=>one([...document.querySelectorAll('textarea[placeholder="Message..."],input[placeholder="Message..."]')].filter(visible));
- const btn=()=>one([...document.querySelectorAll("button")].filter(b=>visible(b)&&(b.innerText||b.getAttribute("aria-label")||"").trim()==="Send Message"));
- const seller=()=>[...document.links].some(a=>a.origin===u.origin&&/^\/(en|ar)\/mid\//.test(a.pathname)&&a.pathname.replace(/\/$/,"")===t.get("seller"));
- const f=box(),b=btn();
- const ok=()=>location.href===u.href&&seller()&&f&&b&&box()===f&&btn()===b&&f.form===b.form&&!f.disabled&&!f.readOnly&&!localStorage.getItem(key)&&!document.querySelector('dialog[open],[aria-modal="true"]');
- if(!ok()||f.value)return "Остановлено. Проверь продавца, форму и историю отправок.";
- const proto=f.tagName==="TEXTAREA"?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
- Object.getOwnPropertyDescriptor(proto,"value").set.call(f,text);
- f.dispatchEvent(new Event("input",{bubbles:true}));
- await new Promise(resolve=>setTimeout(resolve,300));
- if(!ok()||f.value!==text||b.disabled||b.getAttribute("aria-disabled")==="true")return "Отправка остановлена.";
- localStorage.setItem(key,"attempted");
- b.click();
- return "Нажата кнопка отправки. Проверь чат OpenSooq.";
-})().then(completion,()=>completion("Проверь чат перед повтором."));"""
+class DialogueUnavailable(ValueError):
+    pass
 
-async def iphone_setup(msg):
-    await msg.reply_text("📱 Настройка iPhone\n\n1. В Safari войди на сайт OpenSooq и выбери английский язык. Пароль вводи только на сайте.\n2. Создай в «Командах» команду «Отправить приветствие». Включи показ в меню «Поделиться», вход — веб-страницы Safari.\n3. Добавь «Выполнить JavaScript на веб-странице», выбери вход команды. Вставь вместо примера код из следующего сообщения. Добавь «Показать результат». При необходимости разреши запуск скриптов в настройках «Команд».\n4. Выбери «Связаться с продавцом» под товаром. Открой ссылку в Safari. Проверь товар и историю чата. Нажатие «Поделиться» → «Отправить приветствие» запускает реальную отправку.")
-    await msg.reply_text('<pre>'+escape(IPHONE_JS)+'</pre>',parse_mode='HTML')
+class AccountLogin:
+    def __init__(self, service):
+        self.service=service
+        self.lock=asyncio.Lock()
+        self.page=None
+        self.token=''
+        self.expires=0
+        self.country='kw'
+        self.diag_flags=set()
+        self.enabled=False
+        self.note='Подключи аккаунт через /account kw.'
+        service.db.executescript("""
+        CREATE TABLE IF NOT EXISTS hello_attempts(owner INTEGER,host TEXT,ad TEXT,seller TEXT,status TEXT,created REAL,
+          PRIMARY KEY(owner,host,ad), UNIQUE(owner,host,seller));
+        """)
+        self.enabled=self.marker.is_file() and service.account_browser.directory.is_dir()
+        if self.enabled:
+            self.note='Профиль сохранён. Сессия проверяется перед отправкой.'
+
+    @property
+    def marker(self):
+        return DATA_DIR / f'hello46-enabled-{ADMIN_ID}'
+
+    def authorized(self,value):
+        return bool(self.token and time.monotonic()<self.expires and isinstance(value,str)
+                    and value.isascii() and secrets.compare_digest(value,'Bearer '+self.token))
+
+    async def close(self):
+        self.token=''
+        self.expires=0
+        remote=getattr(self.service,'account_web',None)
+        if remote:
+            await remote.disconnect_viewers()
+        self.page=None
+
+    async def _open(self):
+        if self.page is None or self.page.is_closed():
+            _,page=await self.service.account_browser.get_page()
+            await page.goto('https://'+self.country+'.opensooq.com/en',wait_until='domcontentloaded',timeout=30000)
+            self.page=page
+
+    async def collect_flags(self,force=False):
+        if self.page and not self.page.is_closed():
+            if re.search('access denied|access restricted|too many requests',await self.page.title(),re.I):
+                self.diag_flags.add('wait')
+
+    async def action(self,authorization,data):
+        async with self.lock:
+            if not self.authorized(authorization):
+                raise PermissionError()
+            action=data.get('action')
+            if action=='close':
+                await self.close()
+                return dict(finished=True,message='Экран закрыт. Отправка отключена.')
+            await self._open()
+            await self.collect_flags()
+            if self.diag_flags:
+                raise ValueError('OpenSooq ограничил доступ. Отправка отключена.')
+            if action=='save':
+                if urlsplit(self.page.url).path.rstrip('/')!='/en' or not await signed_in(self.page,self.country):
+                    raise ValueError('На главной странице выбранной страны не видна кнопка My Profile. Войди и вернись на главную на английском.')
+                if not self.authorized(authorization):
+                    raise PermissionError()
+                self.marker.write_text(self.country,encoding='ascii')
+                self.enabled=True
+                self.note='Профиль подключён. Нажатие «Связаться с продавцом» отправляет одно приветствие.'
+                await self.close()
+                return dict(finished=True,message=self.note)
+            if action=='login':
+                await self.page.goto('https://'+self.country+'.opensooq.com/en',wait_until='domcontentloaded')
+            elif action=='chats':
+                await self.page.goto('https://my.opensooq.com/chats',wait_until='domcontentloaded')
+            await self.page.bring_to_front()
+            return dict(message='После входа вернись на главную и нажми «Сохранить вход».')
+
+    async def command(self,msg,cmd):
+        async with self.lock:
+            if cmd in ('/account_diag','/chatstatus'):
+                await msg.reply_text(self.note)
+                return
+            if cmd=='/account_off':
+                self.enabled=False
+                self.marker.unlink(missing_ok=True)
+                await self.close()
+                await self.service.account_browser.close()
+                self.note='Отправка выключена. Профиль остаётся на диске. Для выхода используй меню OpenSooq.'
+                await msg.reply_text(self.note)
+                return
+            args=msg.text.split()
+            country=args[1].lower() if len(args)==2 else 'kw'
+            if country not in COUNTRIES or len(args)>2:
+                raise ValueError('Пример команды /account kw')
+            origin=account_origin()
+            if not getattr(self.service,'account_web',None) or not (self.service.account_web.assets/'core/rfb.js').is_file():
+                raise ValueError('Нужны Web Service с PORT и noVNC в /opt/novnc. Проверь Dockerfile.')
+            await self.close()
+            self.marker.unlink(missing_ok=True)
+            self.enabled=False
+            self.diag_flags.clear()
+            self.country=country
+            self.token=secrets.token_urlsafe(32)
+            self.expires=time.monotonic()+900
+            self.note='Ожидаю ручной вход. Отправка выключена.'
+            keyboard=InlineKeyboardMarkup([[InlineKeyboardButton('Открыть личный Chrome',url=origin+'/account#'+self.token)]])
+            await msg.reply_text(COUNTRY_LABELS[country]+' · Личная ссылка на 15 минут. Не пересылай её. В своём серверном Chrome проверь адрес OpenSooq, войди на сайте, вернись на английскую главную и нажми «Сохранить вход». Профиль остаётся на диске Render. Пароль в Telegram не отправляй.',reply_markup=keyboard,protect_content=True)
+
+async def signed_in(page,country):
+    u=urlsplit(page.url)
+    return (u.scheme=='https' and u.netloc==country+'.opensooq.com'
+            and await page.get_by_role('button',name='My Profile',exact=True).is_visible())
+
+async def send_greeting(service,token):
+    login=service.account_login
+    if login.lock.locked():
+        return 'Аккаунт занят. Повтор не поставлен в очередь.'
+    async with login.lock:
+        if not login.enabled or login.token or service.closing or not login.marker.is_file():
+            return 'Сначала подключи профиль через /account kw или /account ae.'
+        row=service.db.execute('SELECT i.url,c.seller FROM mobile_items i JOIN iphone_contacts c USING(owner,token) WHERE owner=? AND token=?',(ADMIN_ID,token)).fetchone()
+        if not row:
+            return 'Нет подтверждённой ссылки на продавца. Отправка отменена.'
+        url=safe_url(row['url'])
+        u=urlsplit(url)
+        m=re.fullmatch(r'/(?:en|ar)/(?:search|lists)/(\d+)(?:/.*)?',u.path)
+        country=login.marker.read_text(encoding='ascii').strip()
+        if not m or country not in COUNTRIES or u.hostname!=country+'.opensooq.com':
+            return 'Страна профиля или ссылка не совпадает. Отправка отменена.'
+        key=(ADMIN_ID,u.hostname,m[1],row['seller'])
+        if service.db.execute('SELECT 1 FROM hello_attempts WHERE owner=? AND host=? AND (ad=? OR seller=?)',key).fetchone():
+            return 'Уже была попытка для товара или продавца. Проверь чат, повтор не отправлен.'
+        page=None
+        attempted=False
+        try:
+            async with asyncio.timeout(60):
+                ctx,_=await service.account_browser.get_page()
+                page=await ctx.new_page()
+                page.set_default_timeout(10000)
+                response=await page.goto(url,wait_until='domcontentloaded',timeout=30000)
+                if not response or response.status!=200 or response.headers.get('x-amzn-waf-action'):
+                    return 'Сайт не открыл объявление. Отправка отменена.'
+                box=page.get_by_placeholder('Message...',exact=True)
+                send=page.get_by_role('button',name='Send Message',exact=True)
+                await box.wait_for(state='visible')
+                async def valid():
+                    v=urlsplit(page.url)
+                    if (v.path.rstrip('/')!=u.path.rstrip('/') or not await signed_in(page,country)
+                        or await box.count()!=1 or await send.count()!=1 or not await send.is_visible()):
+                        return False
+                    return await page.evaluate("""seller=>Array.from(document.links).some(a=>a.origin===location.origin && a.pathname.replace(/\\/$/,'')===seller)""",row['seller'])
+                if not await valid() or await box.input_value():
+                    return 'Не удалось сверить профиль, продавца или пустое поле сообщения. Отправка отменена.'
+                await box.fill(FIRST_MESSAGE)
+                if not await valid() or await box.input_value()!=FIRST_MESSAGE or not await send.is_enabled():
+                    return 'Форма изменилась. Отправка отменена.'
+                with service.db:
+                    service.db.execute("INSERT INTO hello_attempts VALUES(?,?,?,?,'attempt',?)",(*key,time.time()))
+                attempted=True
+                await send.click(timeout=5000)
+                for _ in range(10):
+                    if await page.get_by_text(FIRST_MESSAGE,exact=True).count() and await page.locator('[id^="msg-"].tw-justify-end').get_by_text(FIRST_MESSAGE,exact=True).count():
+                        with service.db:
+                            service.db.execute("UPDATE hello_attempts SET status='visible' WHERE owner=? AND host=? AND ad=?",key[:3])
+                        return 'Приветствие видно в исходящих. Доставка не проверена.'
+                    await asyncio.sleep(.4)
+        except Exception as exc:
+            log.warning('[hello46] failure=%s attempted=%s',type(exc).__name__,attempted)
+            if not attempted:
+                return 'Не отправлено. Проверь вход через /account и доступность формы Send Message.'
+        finally:
+            if page:
+                with suppress(Exception):
+                    await asyncio.wait_for(page.close(),3)
+        return 'Попытка выполнена. Доставка не подтверждена. Проверь чат OpenSooq. Повтор заблокирован.'
+
+
+class PersistentOpenSooqBrowser:
+    """Один выделенный профиль и один браузер для ручного входа и переписки."""
+    def __init__(self, directory=None):
+        self.directory=Path(directory) if directory is not None else DATA_DIR/f'personal46-{ADMIN_ID}'
+        self.lock=asyncio.Lock()
+        self.pw=self.context=self.page=None
+        self._file_lock=None
+        self.desktop=RemoteChromeDesktop()
+        self.startup_stage='idle'
+        self.startup_issue=''
+        self.on_blocked=None
+
+    def _acquire_profile(self):
+        import fcntl
+        self.directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+        os.chmod(self.directory,0o700)
+        fd=os.open(self.directory/'.bot-profile.lock',os.O_RDWR|os.O_CREAT,0o600)
+        try:
+            os.fchmod(fd,0o600)
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._file_lock=fd
+
+    def _release_profile(self):
+        if self._file_lock is not None:
+            fd,self._file_lock=self._file_lock,None
+            os.close(fd)
+
+    def _context_closed(self,context):
+        if self.context is context:
+            self.context=self.page=None
+
+    async def _restrict_navigation(self,route):
+        request=route.request
+        if request.is_navigation_request():
+            try:
+                allowed=request.url.startswith('https://') and public_navigation_allowed(request.url,request.frame.parent_frame is None)
+            except (ValueError,AttributeError):
+                allowed=False
+            if not allowed:
+                if self.on_blocked is not None:
+                    self.on_blocked(request)
+                await route.abort()
+                return
+        await route.continue_()
+
+    async def get_page(self):
+        async with self.lock:
+            if self.context is not None and self.desktop.running:
+                if self.page is None or self.page.is_closed():
+                    self.page=await self.context.new_page()
+                    self.page.set_default_timeout(12000)
+                self.startup_stage='ready'
+                self.startup_issue=''
+                return self.context,self.page
+            # Завершаем оставшийся транспорт после неожиданного закрытия Chromium.
+            await self._shutdown()
+            try:
+                self._acquire_profile()
+            except BlockingIOError:
+                raise DialogueUnavailable('Постоянный профиль уже используется другим процессом. Второй браузер не запущен; файлы блокировки не удаляются.') from None
+            try:
+                self.startup_stage='display'
+                await self.desktop.start()
+                self.startup_stage='chrome'
+                from playwright.async_api import async_playwright
+                self.pw=await async_playwright().start()
+                launch_options={}
+                launch_options.update(headless=False,channel='chrome',
+                    env={**{k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ},**self.desktop.environment},no_viewport=True,
+                    args=['--disable-dev-shm-usage','--window-position=0,0',
+                          '--window-size=1000,900'])
+                self.context=await self.pw.chromium.launch_persistent_context(
+                    str(self.directory),**launch_options,locale='en-US',
+                    accept_downloads=False,timeout=30000)
+                self.context.on('close',self._context_closed)
+                await self.context.route('**/*',self._restrict_navigation)
+                pages=[page for page in self.context.pages if not page.is_closed()]
+                self.page=pages[0] if pages else await self.context.new_page()
+                self.page.set_default_timeout(12000)
+                self.startup_stage='ready'
+                self.startup_issue=''
+                return self.context,self.page
+            except asyncio.CancelledError:
+                await self._shutdown()
+                raise
+            except Exception as error:
+                code=(getattr(self.desktop,'issue','') or type(error).__name__) if self.startup_stage=='display' else type(error).__name__
+                self.startup_issue=self.startup_stage+':'+code
+                log.warning('[account_browser_start] stage=%s code=%s',self.startup_stage,code)
+                await self._shutdown()
+                label='экран' if self.startup_stage=='display' else 'Chrome'
+                raise DialogueUnavailable('Не удалось запустить '+label+' ('+code+'). Подробности: /account_diag. Ссылка сохраняет свой срок; автоматического повтора запуска нет.') from None
+
+    async def _shutdown(self):
+        context,pw=self.context,self.pw
+        self.context=self.page=self.pw=None
+        try:
+            if context is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(context.close(),timeout=10)
+        finally:
+            try:
+                if pw is not None:
+                    with suppress(Exception):
+                        await asyncio.wait_for(pw.stop(),timeout=10)
+            finally:
+                try:
+                    await self.desktop.close()
+                finally:
+                    self._release_profile()
+
+    async def close(self):
+        async with self.lock:
+            await self._shutdown()
+
+
+
+ACCOUNT_PAGE = r'''<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="referrer" content="no-referrer"><title>Chrome · OpenSooq</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111724;color:#eef2fa;font:16px system-ui}main{max-width:1100px;margin:auto;padding:12px}h1{font-size:22px;margin:8px 0}p{line-height:1.4}button,input{font:inherit;border:1px solid #627089;border-radius:9px;padding:11px}button{background:#2367d9;color:white;margin:4px 2px;min-height:44px}button:disabled{opacity:.45}button.secondary{background:#26344d}input{width:100%;background:#1a263d;color:white}#status{white-space:pre-wrap;padding:10px;border-radius:8px;background:#1c2940;min-height:44px}#desktop{width:100%;height:min(72vh,900px);min-height:300px;background:#080b11;overflow:hidden;border:1px solid #506077;border-radius:8px}small{display:block;color:#becadd;line-height:1.4;margin:8px 0}.row{display:flex;flex-wrap:wrap;gap:3px}.row button{flex:1}#reconnect{display:none}#keyboard-box{margin-top:12px}a{color:#9ec0ff}
+</style></head><body><main>
+<h1>Chrome на сервере</h1>
+<p>Войдите в OpenSooq на экране Chrome. Вернитесь на английскую главную и нажмите «Сохранить вход».</p>
+<div class="row"><button id="login" data-control>Главная</button><button id="chats" data-control>Чаты</button><button id="save" data-control>Сохранить вход</button></div>
+<div class="row"><button id="scale" class="secondary" data-control>Крупнее</button><button id="focus" class="secondary" data-control>Показать вкладку OpenSooq</button><button id="close" class="secondary">Закрыть доступ</button></div>
+<p id="status" role="status" aria-live="polite">Запускаем Chrome и удалённый экран…</p>
+<button id="reconnect" class="secondary">Подключить экран снова</button>
+<div id="desktop" aria-label="Удалённый экран Chrome"></div>
+<div id="keyboard-box"><small>Нажми поле в Chrome, затем используй клавиши ниже. Ввод идёт на твой сервер Render.</small>
+<div id="keys" style="display:flex;flex-wrap:wrap;gap:3px"></div>
+<div class="row"><button id="caps">Aa</button><button id="enter">Enter</button><button id="backspace">⌫</button><button id="tab">Tab</button></div></div>
+<small>Ссылка действует 15 минут. Пароли и коды вводятся на этой странице. Не пересылайте ссылку. Если OpenSooq просит подождать, ввод останавливается. Само подключение браузера сообщений не отправляет.</small>
+</main><script type="module">
+'use strict';
+const token=location.hash.slice(1);history.replaceState(null,'','/account');
+const status=document.querySelector('#status'),screen=document.querySelector('#desktop'),reconnect=document.querySelector('#reconnect');
+let rfb=null,connected=false,ended=false,paused=false,actionPending=false,large=false,connecting=false,lastStartError='';
+function notice(text){status.textContent=text}
+function controls(){document.querySelectorAll('[data-control]').forEach(button=>button.disabled=ended||paused||actionPending||!connected);document.querySelector('#close').disabled=ended||actionPending}
+function blank(){if(rfb){rfb.viewOnly=true;rfb.disconnect();rfb=null}connected=false;screen.replaceChildren();controls()}
+function finish(text){ended=true;blank();reconnect.style.display='none';notice(text+(lastStartError?'\n\nОшибка запуска: '+lastStartError:''))}
+async function request(path,body,initial=false){
+ const headers={};if(body)headers['Content-Type']='application/json';if(token)headers.Authorization='Bearer '+token;
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),path==='/account-api/connect'?120000:45000);
+ try{const response=await fetch(path,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,cache:'no-store',credentials:'same-origin',referrerPolicy:'no-referrer',signal:controller.signal});
+ let data={};try{data=await response.json()}catch{}
+ if(!response.ok){if(response.status===401)finish(data.error||'Доступ истёк. Получите новую ссылку через /account.');throw Error(data.error||'Подключение не завершено. Отчёт: /account_diag.')}return data
+ }finally{clearTimeout(timer)}
+}
+async function connect(initial=false){
+ if(connecting||ended||paused)return;connecting=true;reconnect.style.display='none';
+ try{
+  await request('/account-api/connect',{action:'connect'},true);
+  const {default:RFB}=await import('/account-assets/core/rfb.js');
+  const address=new URL('/account-api/desktop',location.href);address.protocol=location.protocol==='https:'?'wss:':'ws:';
+  rfb=new RFB(screen,address.href,{shared:true});rfb.scaleViewport=true;rfb.resizeSession=false;rfb.qualityLevel=6;rfb.compressionLevel=2;
+  const current=rfb;
+  rfb.addEventListener('connect',()=>{if(rfb!==current)return;connected=true;lastStartError='';controls();notice('Chrome подключён. Войдите в OpenSooq на его экране.')});
+  rfb.addEventListener('disconnect',()=>{if(rfb!==current)return;rfb=null;connected=false;screen.replaceChildren();controls();if(!ended&&!paused){notice('Экран отключился. Ввод автоматически не повторяется. Можно подключить экран снова.');reconnect.style.display='inline-block'}});
+  rfb.addEventListener('securityfailure',()=>{if(rfb!==current)return;connected=false;controls();notice('Не удалось подключить удалённый экран. Отправьте /account_diag.')});
+ }catch(error){if(!ended){lastStartError=error.name==='AbortError'?'Сервер не успел ответить. Повторного входа или ввода не было. Отправьте /account_diag.':error.message;notice(lastStartError);reconnect.style.display='inline-block'}}finally{connecting=false;controls()}
+}
+async function action(name,extra={}){
+ if(ended||actionPending||(paused&&name!=='close'))return;actionPending=true;controls();
+ const previous=rfb;if(previous)previous.viewOnly=true;
+ try{const result=await request('/account-api/action',{action:name,...extra});if(result.finished){finish(result.message);return}notice(result.message||'Проверьте экран Chrome.')}
+ catch(error){if(!ended)notice(error.name==='AbortError'?'Результат действия неизвестен. Проверьте экран; автоматического повтора нет.':error.message)}
+ finally{actionPending=false;if(rfb&&connected&&!paused&&!ended)rfb.viewOnly=false;controls()}
+}
+function key(symbol,code){if(connected&&!ended&&!paused&&!actionPending&&rfb)rfb.sendKey(symbol,code)}
+
+let caps=false;
+function draw(){
+ const panel=document.querySelector('#keys');panel.replaceChildren();
+ const chars='1234567890'+(caps?'QWERTYUIOPASDFGHJKLZXCVBNM':'qwertyuiopasdfghjklzxcvbnm')+Array.from({length:95},(_,i)=>String.fromCharCode(i+32)).filter(c=>!/^[a-z0-9]$/i.test(c)).join('');
+ for(const c of chars){
+  const k=document.createElement('button');k.style.cssText='flex:0 0 9%;padding:5px;min-width:0;min-height:36px;margin:0';
+  k.textContent=c===' '?'␣':c;k.onclick=()=>key(c.charCodeAt(0),'Unidentified');panel.appendChild(k);
+ }
+}
+document.querySelector('#caps').onclick=()=>{caps=!caps;draw()};draw();
+document.querySelector('#enter').onclick=()=>key(0xff0d,'Enter');document.querySelector('#backspace').onclick=()=>key(0xff08,'Backspace');document.querySelector('#tab').onclick=()=>key(0xff09,'Tab');
+for(const name of ['login','chats','save','close','focus'])document.querySelector('#'+name).onclick=()=>action(name);
+document.querySelector('#scale').onclick=()=>{if(!rfb)return;large=!large;rfb.scaleViewport=!large;rfb.clipViewport=large;rfb.dragViewport=large;document.querySelector('#scale').textContent=large?'Уместить экран':'Крупнее';notice(large?'Экран увеличен. Перетаскивайте его, чтобы увидеть нужное место.':'Весь экран помещается в окне.')};
+reconnect.onclick=()=>{if(rfb){rfb.disconnect();rfb=null}screen.replaceChildren();connect(false)};
+window.addEventListener('pagehide',()=>{if(rfb)rfb.disconnect()});
+setInterval(async()=>{if(ended||connecting)return;try{const state=await request('/account-api/state');if(state.paused&&!paused){paused=true;blank();notice(state.message);reconnect.style.display='none'}}catch{}},2500);
+controls();connect(Boolean(token));
+</script></body></html>
+'''
+
+
+def account_origin():
+    raw=os.getenv('RENDER_EXTERNAL_URL','').strip()
+    parsed=urlsplit(raw)
+    if parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {'','/'}:
+        raise ValueError('Не найден HTTPS-адрес сервиса. Задайте RENDER_EXTERNAL_URL адресом вашего сервиса Render без пути и параметров.')
+    return raw.rstrip('/')
+
+
+class AccountWebServer:
+    """One Render HTTP port, with authenticated WebSocket-to-local-VNC relay."""
+    COOKIE = '__Host-opensooq-desktop'
+
+    def __init__(self, service, assets=None):
+        self.service = service
+        self.assets = Path(assets or '/opt/novnc').resolve()
+        self.runner = None
+        self.site = None
+        self.connections = set()
+        service.account_web = self
+
+    @staticmethod
+    def security_headers():
+        return {
+            'Cache-Control': 'no-store, max-age=0', 'Referrer-Policy': 'no-referrer',
+            'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+            'Content-Security-Policy': "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        }
+
+    def credential(self, request):
+        header = request.headers.get('Authorization')
+        return header if header is not None else 'Bearer ' + request.cookies.get(self.COOKIE, '')
+
+    def check(self, request, origin=False, header_only=False):
+        from aiohttp import web
+        credential = request.headers.get('Authorization', '') if header_only else self.credential(request)
+        if not self.service.account_login.authorized(credential):
+            raise web.HTTPUnauthorized(text='Доступ истёк. Получите ссылку командой /account.')
+        if origin and request.headers.get('Origin') != account_origin():
+            raise web.HTTPForbidden(text='Источник запроса не разрешён.')
+        return credential
+
+    async def request_json(self, request):
+        from aiohttp import web
+        if request.content_type != 'application/json':
+            raise web.HTTPBadRequest(text='Нужен JSON-запрос.')
+        try:
+            raw = await request.read()
+            if not 0 < len(raw) <= 8192:
+                raise ValueError()
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError()
+            return data
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text='Некорректный запрос.') from None
+
+    def create_app(self):
+        from aiohttp import web
+
+        @web.middleware
+        async def errors(request, handler):
+            try:
+                response = await handler(request)
+            except web.HTTPException as error:
+                response = web.json_response({'error': error.text[:500]}, status=error.status)
+            except PermissionError:
+                response = web.json_response({'error': 'Доступ истёк. Получите ссылку командой /account.'}, status=401)
+            except DialogueUnavailable as error:
+                response = web.json_response({'error': str(error)[:600]}, status=503)
+            except ValueError as error:
+                response = web.json_response({'error': str(error)[:600]}, status=400)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # No exception details, account input, cookies or URLs in server logs.
+                log.warning('[account_web] operation_failed')
+                response = web.json_response({'error': 'Удалённый экран не ответил. Отправьте /account_diag; повторного ввода не было.'}, status=503)
+            if not response.prepared:
+                response.headers.update(self.security_headers())
+            return response
+
+        app = web.Application(middlewares=[errors], client_max_size=8192)
+        app.router.add_get('/', self.health)
+        app.router.add_get('/healthz', self.health)
+        app.router.add_get('/account', self.page)
+        app.router.add_post('/account-api/connect', self.connect)
+        app.router.add_get('/account-api/state', self.state)
+        app.router.add_post('/account-api/action', self.action)
+        app.router.add_get('/account-api/desktop', self.desktop)
+        app.router.add_get('/account-assets/{name:.*}', self.asset)
+        return app
+
+    async def health(self, request):
+        from aiohttp import web
+        return web.json_response({'status':'ok','version':'v46-one-tap'})
+
+    async def page(self, request):
+        from aiohttp import web
+        return web.Response(text=ACCOUNT_PAGE, content_type='text/html')
+
+    async def connect(self, request):
+        from aiohttp import web
+        credential = self.check(request, origin=True)
+        await self.request_json(request)
+        if not self.assets.joinpath('core/rfb.js').is_file():
+            raise DialogueUnavailable('Файлы удалённого экрана отсутствуют. Проверьте установку noVNC в Dockerfile.')
+        manager = self.service.account_login
+        async with manager.lock:
+            if not manager.authorized(credential):
+                raise PermissionError()
+            await manager._open()
+            await manager.collect_flags(force=True)
+            if 'wait' in manager.diag_flags:
+                raise ValueError('OpenSooq просит подождать. Ввод остановлен; срок ожидания сайт не указал.')
+            await manager.page.bring_to_front()
+            token = manager.token
+            remaining = max(1, int(manager.expires - time.monotonic()))
+        response = web.json_response({'message': 'Chrome готов. Войдите в OpenSooq на удалённом экране.', 'version': '46'})
+        response.set_cookie(self.COOKIE, token, max_age=remaining, path='/', secure=True, httponly=True, samesite='Strict')
+        return response
+
+    async def state(self, request):
+        from aiohttp import web
+        self.check(request)
+        manager = self.service.account_login
+        paused = 'wait' in manager.diag_flags
+        return web.json_response({'active': True, 'paused': paused,
+                                  'message': 'OpenSooq просит подождать. Ввод остановлен; срок сайт не указал.' if paused else ''})
+
+    async def action(self, request):
+        from aiohttp import web
+        credential = self.check(request, origin=True)
+        data = await self.request_json(request)
+        if data.get('action') not in {'login', 'chats', 'save', 'close', 'focus'}:
+            raise ValueError('Действие не поддерживается.')
+        result = await asyncio.wait_for(self.service.account_login.action(credential, data), 40)
+        response = web.json_response(result)
+        if result.get('finished'):
+            response.del_cookie(self.COOKIE, path='/', secure=True, httponly=True, samesite='Strict')
+        return response
+
+    async def asset(self, request):
+        from aiohttp import web
+        self.check(request)
+        name = request.match_info['name']
+        path = (self.assets / name).resolve()
+        if (not path.is_relative_to(self.assets) or name.split('/', 1)[0] not in {'core', 'vendor'}
+                or path.suffix not in {'.js', '.css', '.json', '.png', '.svg'} or not path.is_file()):
+            raise web.HTTPNotFound(text='Не найдено.')
+        response = web.FileResponse(path)
+        if path.suffix == '.js':
+            response.content_type = 'text/javascript'
+        return response
+
+    async def desktop(self, request):
+        from aiohttp import web, WSMsgType
+        credential = self.check(request, origin=True)
+        manager = self.service.account_login
+        if 'wait' in manager.diag_flags:
+            raise web.HTTPConflict(text='OpenSooq просит подождать. Ввод остановлен.')
+        if len(self.connections) >= 1:
+            raise web.HTTPConflict(text='Закройте другие вкладки удалённого экрана.')
+        display = self.service.account_browser.desktop
+        if not display.running or display.port is None:
+            raise DialogueUnavailable('Удалённый экран закрыт. Отправьте /account_diag.')
+        reader, writer = await asyncio.wait_for(asyncio.open_connection('127.0.0.1', display.port), 3)
+        ws = web.WebSocketResponse(protocols=('binary',), heartbeat=20, max_msg_size=1024*1024, compress=False)
+        tasks = []
+        try:
+            if not manager.authorized(credential) or 'wait' in manager.diag_flags:
+                raise PermissionError()
+            ws.headers.update(self.security_headers())
+            await ws.prepare(request)
+            self.connections.add(ws)
+
+            async def browser_to_phone():
+                while True:
+                    data = await reader.read(65536)
+                    if not data:
+                        break
+                    if not manager.authorized(credential):
+                        break
+                    await ws.send_bytes(data)
+
+            async def phone_to_browser():
+                async for message in ws:
+                    if not manager.authorized(credential) or 'wait' in manager.diag_flags:
+                        break
+                    if message.type == WSMsgType.BINARY:
+                        writer.write(message.data)
+                        await writer.drain()
+                    elif message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}:
+                        break
+                    elif message.type == WSMsgType.TEXT:
+                        break
+
+            async def lifetime():
+                while manager.authorized(credential):
+                    if 'wait' in manager.diag_flags:
+                        break
+                    await asyncio.sleep(0.5)
+                    # Observation only: no login requests, clicks or submissions.
+                    async with manager.lock:
+                        if manager.authorized(credential):
+                            await manager.collect_flags()
+
+            tasks = [asyncio.create_task(coroutine()) for coroutine in
+                     (browser_to_phone, phone_to_browser, lifetime)]
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.connections.discard(ws)
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+            if ws.prepared:
+                await ws.close()
+        return ws
+
+    async def disconnect_viewers(self):
+        # Called on Save, Close, expiry, a new link and account_off.
+        for ws in tuple(self.connections):
+            with suppress(Exception):
+                await asyncio.wait_for(ws.close(), 2)
+
+    async def start(self, port):
+        from aiohttp import web
+        self.runner = web.AppRunner(self.create_app(), access_log=None, shutdown_timeout=3)
+        await self.runner.setup()
+        self.site = web.TCPSite(self.runner, '0.0.0.0', port)
+        try:
+            await self.site.start()
+        except BaseException:
+            await self.runner.cleanup()
+            self.runner = self.site = None
+            raise
+
+    async def close(self):
+        await self.disconnect_viewers()
+        if self.runner is not None:
+            await self.runner.cleanup()
+            self.runner = self.site = None
+
+
+
 
 def mobile_owner(u):
     return bool(u.effective_user and u.effective_chat and u.effective_chat.type=='private' and u.effective_user.id==u.effective_chat.id==ADMIN_ID)
@@ -2705,11 +3306,11 @@ def photo_link(db,ad):
     return token
 
 def contact_button(token):
-    return InlineKeyboardButton('💬 Связаться с продавцом',callback_data='pic:contact:'+token)
+    return InlineKeyboardButton('💬 Связаться с продавцом',callback_data='pic:hello46:'+token)
 
 def mobile_buttons(row):
     t=row['token']
-    return InlineKeyboardMarkup([[contact_button(t)],[InlineKeyboardButton('↗ Открыть объявление',url=row['url'])],
+    return InlineKeyboardMarkup([[InlineKeyboardButton('Отправить приветствие',callback_data='pic:hello46:'+t)],[InlineKeyboardButton('↗ Открыть объявление',url=row['url'])],
         [InlineKeyboardButton('💬 Мои чаты',url='https://my.opensooq.com/chats')],
         [InlineKeyboardButton('📷 Добавить фото',callback_data='pic:add:'+t)],
         [InlineKeyboardButton('🗂 Посмотреть',callback_data='pic:view:'+t)],
@@ -2721,6 +3322,13 @@ async def mobile_menu(update,context,data):
     db=context.application.bot_data['service'].db
     msg=update.effective_message
     context.user_data.pop('image_prompt',None)
+    if data.startswith('pic:hello46:'):
+        if not os.getenv('ADMIN_ID','').strip():
+            await msg.reply_text('Задай ADMIN_ID в Render.')
+            return
+        result=await send_greeting(context.application.bot_data['service'],data.split(':',2)[2])
+        await msg.reply_text(result,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Открыть чаты',url='https://my.opensooq.com/chats')]]))
+        return
     if data=='pic:home':
         rows=db.execute('SELECT i.*,count(*) AS n FROM mobile_items i JOIN mobile_photos p USING(owner,token) WHERE owner=? GROUP BY token ORDER BY max(p.rowid) DESC LIMIT 10',(ADMIN_ID,))
         keys=[[InlineKeyboardButton(f"📷 {r['n']} · {r['title'][:40]}",callback_data='pic:view:'+r['token'])] for r in rows]
@@ -2734,22 +3342,7 @@ async def mobile_menu(update,context,data):
         await msg.reply_text('Карточка недоступна.')
         return
     if action=='contact':
-        url=safe_url(row['url'])
-        ad=re.search(r'/(?:search|lists)/([0-9]+)(?:/|$)',urlsplit(url).path)
-        seller=db.execute('SELECT seller FROM iphone_contacts WHERE owner=? AND token=?',args).fetchone()
-        body=f"💬 <b>{escape(row['title'])}</b>\n\n<code>{escape(FIRST_MESSAGE)}</code>\n\n"
-        links=[[InlineKeyboardButton('↗ Открыть объявление',url=url)],[InlineKeyboardButton('📷 Добавить фото в черновик',callback_data='pic:add:'+t)]]
-        if ad and seller:
-            target=url+'#'+urlencode({'hello':ad[1],'seller':seller[0]})
-            links.insert(0,[InlineKeyboardButton('📱 Открыть для команды iPhone',url=target)])
-            body+='Открой ссылку для iPhone в Safari. Проверь товар, затем «Поделиться» → «Отправить приветствие». Настройка — /iphone.'
-        else:
-            body+='Для команды iPhone нужна новая карточка с профилем продавца. Можно скопировать текст и отправить вручную.'
-        copy=InlineKeyboardButton('📋 Скопировать текст',api_kwargs={'copy_text':{'text':FIRST_MESSAGE}})
-        try:
-            await msg.reply_text(body,parse_mode='HTML',reply_markup=InlineKeyboardMarkup([[copy],*links]))
-        except BadRequest:
-            await msg.reply_text(body,parse_mode='HTML',reply_markup=InlineKeyboardMarkup(links))
+        await msg.reply_text('Старая кнопка ничего не отправила. Новая кнопка сразу отправляет приветствие.\n'+FIRST_MESSAGE,reply_markup=mobile_buttons(row))
     elif action=='add':
         prompt=await msg.reply_text('📷 '+row['title']+'\nОтветь на это сообщение фотографией в течение 10 минут. До 5 фото. /cancel — отменить.')
         context.user_data['image_prompt']=(t,prompt.message_id,time.time()+600)
@@ -2796,8 +3389,17 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     command = message.text.strip().split(maxsplit=1)[0].split('@')[0].lower() if message.text.strip() else ''
     if command in ('/cancel','/start'):
         context.user_data.pop('image_prompt',None)
-    if command in ('/account','/iphone') and mobile_owner(update):
-        await iphone_setup(message)
+    if command in ('/account','/account_off','/chatstatus','/account_diag','/iphone') and mobile_owner(update):
+        if not os.getenv('ADMIN_ID','').strip():
+            await message.reply_text('Задай ADMIN_ID в Render.')
+            return
+        if command=='/iphone':
+            await message.reply_text('Команды iPhone больше не нужны. Вход — /account kw. Кнопка отправит '+FIRST_MESSAGE)
+            return
+        try:
+            await service.account_login.command(message,command)
+        except (ValueError,OSError) as exc:
+            await message.reply_text(str(exc) if isinstance(exc,ValueError) else 'Проверь постоянный диск Render.')
         return
     if command in ('/photos','/dialogs') and mobile_owner(update):
         await mobile_menu(update,context,'pic:home')
@@ -2813,7 +3415,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text('Поиск уже выполняется или приостановлен.')
         return
     if command == '/version':
-        await message.reply_text('Версия v45-iphone-r1 · загрузка HTTP с резервным Chrome.')
+        await message.reply_text('Версия v46-one-tap · загрузка HTTP с резервным Chrome.')
         return
     if not service.permitted(user.id):
         await handle_commands(update, context)
@@ -3152,7 +3754,7 @@ class HealthServer:
         from aiohttp import web
 
         async def health(request):
-            return web.json_response({'status': 'ok', 'version': 'parser-v45-iphone-r1'})
+            return web.json_response({'status': 'ok', 'version': 'parser-v46-one-tap'})
         app = web.Application()
         app.router.add_get('/healthz', health)
         app.router.add_get('/', health)
@@ -3204,13 +3806,22 @@ def build_app(token, allowed, database):
     async def setup(app):
         service = Service(app.bot, allowed, database)
         app.bot_data['service'] = service
-        log.info('[startup] parser-v45-iphone-r1 database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
+        log.info('[startup] parser-v46-one-tap database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
         if os.getenv('PORT'):
-            server = HealthServer()
+            server = AccountWebServer(service)
             await server.start(int(os.environ['PORT']))
             app.bot_data['health_server'] = server
         if app.job_queue is None:
             raise RuntimeError('Установите python-telegram-bot[job-queue].')
+        async def expire_login(context):
+            login=service.account_login
+            if login.token and login.expires<=time.monotonic():
+                async with login.lock:
+                    if login.token and login.expires<=time.monotonic():
+                        await login.close()
+                        login.note='Ссылка истекла. Запроси /account заново.'
+                        await service.account_browser.close()
+        app.job_queue.run_repeating(expire_login,interval=15,first=15)
         async def snapshot(context):
             try:
                 await asyncio.to_thread(daily_backup, database)
@@ -3221,7 +3832,7 @@ def build_app(token, allowed, database):
         commands = [BotCommand('start', 'Меню'), BotCommand('check', 'Найти объявления'), BotCommand('resume', 'Продолжить поиск'), BotCommand('pause', 'Остановить поиск'), BotCommand('status', 'Результаты'), BotCommand('testsource', 'Проверить выдачу'), BotCommand('saved', 'Мои поиски'), BotCommand('version', 'Версия парсера'), BotCommand('help', 'Справка'), BotCommand('id', 'Мой ID')]
         try:
             await app.bot.set_my_commands(commands)
-            await app.bot.set_my_commands(commands + [BotCommand('proxies', 'Прокси'), BotCommand('newproxy', 'Сменить основной прокси'), BotCommand('addproxy', 'Добавить резервный'), BotCommand('nextproxy', 'Переключить прокси'), BotCommand('users', 'Пользователи')], scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+            await app.bot.set_my_commands(commands + [BotCommand('account','Подключить OpenSooq'), BotCommand('account_off','Выключить отправку'), BotCommand('chatstatus','Статус отправки'), BotCommand('proxies', 'Прокси'), BotCommand('newproxy', 'Сменить основной прокси'), BotCommand('addproxy', 'Добавить резервный'), BotCommand('nextproxy', 'Переключить прокси'), BotCommand('users', 'Пользователи')], scope=BotCommandScopeChat(chat_id=ADMIN_ID))
         except TelegramError as exc:
             log.warning('[startup_commands] %s', error_text(exc))
 
@@ -3314,7 +3925,7 @@ def main():
     if not token:
         raise SystemExit('Задайте BOT_TOKEN в Environment на Render.')
     allowed = {ADMIN_ID} | {int(v.strip()) for v in os.getenv('ALLOWED_TELEGRAM_IDS', '').split(',') if v.strip()}
-    log.info('[boot_v40] Создание Telegram Application')
+    log.info('[boot_v46] Создание Telegram Application')
     app = build_app(token, allowed, DATABASE)
     try:
         app.run_polling(allowed_updates=['message', 'callback_query'], bootstrap_retries=3)
