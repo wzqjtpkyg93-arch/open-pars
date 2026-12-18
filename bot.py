@@ -1904,7 +1904,7 @@ class RemoteChromeDesktop:
                 self._temporary = tempfile.TemporaryDirectory(prefix='opensooq-xvfb-')
                 self._startup_log = Path(self._temporary.name) / 'startup.log'
                 self._startup_log.touch(mode=384)
-                process = await asyncio.create_subprocess_exec('xvfb-run', '--auto-servernum', '--error-file=' + str(self._startup_log), '--server-args=-screen 0 1000x900x24 -nolisten tcp -noreset', sys.executable, '-u', '-c', self.HOLD_DISPLAY, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+                process = await asyncio.create_subprocess_exec('xvfb-run', '--auto-servernum', '--error-file=' + str(self._startup_log), f'--server-args=-screen 0 {self.width}x{self.height}x24 -nolisten tcp -noreset', sys.executable, '-u', '-c', self.HOLD_DISPLAY, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
                 self.processes.append(process)
                 self._monitors.append(asyncio.create_task(self._observe_errors(process.stderr)))
                 try:
@@ -3052,6 +3052,7 @@ async def agent_poll(service):
             async with asyncio.timeout(70):
                 ctx,_=await service.account_browser.get_page()
                 page=await ctx.new_page()
+                await page.set_viewport_size(dict(width=1000,height=760))
                 page.set_default_timeout(7000)
                 await agent_step(service,row,page)
         except Exception as exc:
@@ -3112,6 +3113,7 @@ class AccountLogin:
     async def _open(self):
         if self.page is None or self.page.is_closed():
             _,page=await self.service.account_browser.get_page()
+            await page.set_viewport_size(dict(width=412,height=720))
             await page.goto('https://'+self.country+'.opensooq.com/en',wait_until='domcontentloaded',timeout=30000)
             self.page=page
 
@@ -3149,9 +3151,11 @@ class AccountLogin:
                 self.note='Профиль подключён. Настрой сообщения в /phrases. Диалоги — /dialogs.'
                 await self.close()
                 return dict(finished=True,message=self.note)
-            if action=='login':
+            if action in ('login','wide'):
+                await self.page.set_viewport_size(dict(width=412,height=720) if action=='login' else dict(width=1000,height=760))
                 await self.page.goto('https://'+self.country+'.opensooq.com/en',wait_until='domcontentloaded')
             elif action=='chats':
+                await self.page.set_viewport_size(dict(width=1000,height=760))
                 await self.page.goto('https://my.opensooq.com/chats',wait_until='domcontentloaded')
             await self.page.bring_to_front()
             return dict(message='После входа открой «Чаты» и нажми «Сохранить вход».')
@@ -3185,7 +3189,7 @@ class AccountLogin:
             self.token=secrets.token_urlsafe(32)
             self.expires=time.monotonic()+900
             self.note='Ожидаю ручной вход. Отправка выключена.'
-            keyboard=InlineKeyboardMarkup([[InlineKeyboardButton('Открыть личный Chrome',url=origin+'/account#'+self.token)]])
+            keyboard=InlineKeyboardMarkup([[InlineKeyboardButton('Открыть мобильный вход',url=origin+'/account#'+self.token)]])
             await msg.reply_text(COUNTRY_LABELS[country]+' · Личная ссылка на 15 минут. Не пересылай её. В своём серверном Chrome проверь адрес OpenSooq, войди на сайте, открой «Чаты» и нажми «Сохранить вход». Профиль остаётся на диске Render. Пароль в Telegram не отправляй.',reply_markup=keyboard,protect_content=True)
 
 def chats_url(value):
@@ -3287,6 +3291,7 @@ async def send_picture(service,ref):
             async with asyncio.timeout(70):
                 ctx,_=await service.account_browser.get_page()
                 page=await ctx.new_page()
+                await page.set_viewport_size(dict(width=1000,height=760))
                 page.set_default_timeout(8000)
                 if not await open_photo_room(page,row,host):
                     return 'Не удалось сверить товар и продавца в чатах. Сначала отправь приветствие и дождись появления диалога.'
@@ -3383,6 +3388,7 @@ async def send_greeting(service,token,automatic=False):
             async with asyncio.timeout(60):
                 ctx,_=await service.account_browser.get_page()
                 page=await ctx.new_page()
+                await page.set_viewport_size(dict(width=1000,height=760))
                 page.set_default_timeout(10000)
                 if not await checked_chats(page):
                     return 'Не вижу авторизованный список чатов. Проверь вход через /account.'
@@ -3434,6 +3440,7 @@ class PersistentOpenSooqBrowser:
         self.pw=self.context=self.page=None
         self._file_lock=None
         self.desktop=RemoteChromeDesktop()
+        self.desktop.width=520
         self.startup_stage='idle'
         self.startup_issue=''
         self.on_blocked=None
@@ -3499,7 +3506,7 @@ class PersistentOpenSooqBrowser:
                 launch_options.update(headless=False,channel='chrome',
                     env={**{k:os.environ[k] for k in ("PATH","HOME","LANG","TMPDIR") if k in os.environ},**self.desktop.environment},no_viewport=True,
                     args=['--disable-dev-shm-usage','--window-position=0,0',
-                          '--window-size=1000,900'])
+                          f'--window-size={self.desktop.width},{self.desktop.height}'])
                 self.context=await self.pw.chromium.launch_persistent_context(
                     str(self.directory),**launch_options,locale='en-US',
                     accept_downloads=False,timeout=30000)
@@ -3550,20 +3557,22 @@ ACCOUNT_PAGE = r'''<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="referrer" content="no-referrer"><title>Chrome · OpenSooq</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#111724;color:#eef2fa;font:16px system-ui}main{max-width:1100px;margin:auto;padding:12px}h1{font-size:22px;margin:8px 0}p{line-height:1.4}button,input{font:inherit;border:1px solid #627089;border-radius:9px;padding:11px}button{background:#2367d9;color:white;margin:4px 2px;min-height:44px}button:disabled{opacity:.45}button.secondary{background:#26344d}input{width:100%;background:#1a263d;color:white}#status{white-space:pre-wrap;padding:10px;border-radius:8px;background:#1c2940;min-height:44px}#desktop{width:100%;height:min(72vh,900px);min-height:300px;background:#080b11;overflow:hidden;border:1px solid #506077;border-radius:8px}small{display:block;color:#becadd;line-height:1.4;margin:8px 0}.row{display:flex;flex-wrap:wrap;gap:3px}.row button{flex:1}#reconnect{display:none}#keyboard-box{margin-top:12px}a{color:#9ec0ff}
+main{max-width:540px;padding:8px 10px 24px}#desktop{height:min(70svh,895px);min-height:290px}#status{margin:5px 0;font-size:14px;padding:6px;min-height:30px}.row button{padding:6px 3px;font-size:14px;margin:2px 0}#keyboard-box{margin-top:5px}#paste{font-size:17px;border-color:#85adff}#paste:focus{outline:2px solid #87c6ff}summary{padding:12px 0;color:#9ec0ff}h1{font-size:17px;margin:4px 0}#entry{position:sticky;bottom:0;background:#111724;padding:5px 0 max(5px,env(safe-area-inset-bottom))}#entry small{margin:3px 0}
 </style></head><body><main>
-<h1>Chrome на сервере</h1>
-<p>Войдите в OpenSooq на экране Chrome. Откройте «Чаты» и нажмите «Сохранить вход».</p>
-<div class="row"><button id="login" data-control>Главная</button><button id="chats" data-control>Чаты</button><button id="save" data-control>Сохранить вход</button></div>
-<div class="row"><button id="scale" class="secondary" data-control>Крупнее</button><button id="focus" class="secondary" data-control>Показать вкладку OpenSooq</button><button id="close" class="secondary">Закрыть доступ</button></div>
-<p id="status" role="status" aria-live="polite">Запускаем Chrome и удалённый экран…</p>
+<h1>OpenSooq · Chrome на твоём сервере</h1>
+<div class="row"><button id="login" data-control>Мобильный</button><button id="chats" data-control>Чаты</button><button id="save" data-control>Сохранить вход</button></div>
+<p id="status" role="status" aria-live="polite">Подключаем удалённый экран…</p>
 <button id="reconnect" class="secondary">Подключить экран снова</button>
 <div id="desktop" aria-label="Удалённый экран Chrome"></div>
-<div id="keyboard-box"><small>Нажми поле в Chrome, затем используй клавиши ниже. Ввод идёт на твой сервер Render.</small>
-<p>Для вставки сначала коснись пустого поля на сайте OpenSooq в Chrome. Проверь адрес и курсор. Зажми поле ниже и выбери «Вставить». Текст сразу уйдёт в выбранное поле через удалённую клавиатуру. Enter нажми отдельно.</p>
-<input data-control id="paste" type="password" placeholder="Зажми здесь → Вставить" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+<div id="entry"><small>Проверь адрес OpenSooq и коснись нужного поля в Chrome. Клавиши передаются на твой Render.</small>
+<input data-control id="paste" type="password" aria-label="Удалённая клавиатура" placeholder="Клавиатура iPhone · Вставить" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+<div class="row"><button id="digits" class="secondary" data-control>123</button><button id="del" class="secondary" data-control>⌫</button><button id="hide" class="secondary">Скрыть</button></div></div>
+<div class="row"><button id="wide" class="secondary" data-control>Версия ПК</button><button id="scale" class="secondary" data-control>Крупнее</button><button id="focus" class="secondary" data-control>К вкладке</button><button id="close" class="secondary">Закрыть</button></div>
+<small>Меняй версию до ввода данных. Обе кнопки заново откроют главную страницу. После входа нажми «Чаты», дождись списка и нажми «Сохранить вход».</small>
+<details id="keyboard-box"><summary>Запасная экранная клавиатура</summary>
 <div id="keys" style="display:flex;flex-wrap:wrap;gap:3px"></div>
-<div class="row"><button id="caps">Aa</button><button id="enter">Enter</button><button id="backspace">⌫</button><button id="tab">Tab</button></div></div>
-<small>Ссылка действует 15 минут. Пароли и коды вводятся на этой странице. Не пересылайте ссылку. Если OpenSooq просит подождать, ввод останавливается. Само подключение браузера сообщений не отправляет.</small>
+<div class="row"><button id="caps">Aa</button><button id="enter">Enter</button><button id="backspace">⌫</button><button id="tab">Tab</button></div></details>
+<small>Ссылка действует 15 минут. Не отправляй данные входа в Telegram. Не пересылайте ссылку. Если OpenSooq просит подождать, ввод останавливается. Само подключение браузера сообщений не отправляет.</small>
 </main><script type="module">
 'use strict';
 const token=location.hash.slice(1);history.replaceState(null,'','/account');
@@ -3604,21 +3613,43 @@ async function action(name,extra={}){
 function key(symbol,code){if(connected&&!ended&&!paused&&!actionPending&&rfb)rfb.sendKey(symbol,code)}
 
 const paste=document.querySelector('#paste');
-paste.addEventListener('input',()=>{paste.value=''});
-paste.addEventListener('paste',event=>{
- event.preventDefault();
- paste.value='';
- if(!event.isTrusted||!connected||ended||paused||actionPending||!rfb)return;
- const chars=event.clipboardData?.getData('text/plain')||'';
+function typeRemote(chars){
+ if(!connected||ended||paused||actionPending||!rfb)return;
  if(!chars||chars.length>200||/[\x00-\x1f\x7f-\x9f]/.test(chars)){
-   notice('Вставь одну строку без переносов, до 200 символов.');return;
+   notice('Нужна одна строка до 200 символов.');return;
  }
  for(const char of chars){
     const c=char.codePointAt(0);
     key(c<256?c:0x01000000+c,'Unidentified');
  }
- paste.blur();notice('Клавиши переданы в Chrome. Проверь поле. Enter не нажат.');
+}
+paste.addEventListener('paste',event=>{
+ const chars=event.clipboardData?.getData('text/plain');
+ if(!event.isTrusted||!chars)return;
+ event.preventDefault();paste.value='';typeRemote(chars);
 });
+paste.addEventListener('input',event=>{
+ if(event.isComposing)return;
+ const chars=paste.value;
+ paste.value='';
+ if(event.isTrusted&&chars)typeRemote(chars);
+});
+paste.addEventListener('compositionend',event=>{
+ const chars=paste.value;
+ paste.value='';
+ if(event.isTrusted&&chars)typeRemote(chars);
+});
+paste.addEventListener('keydown',event=>{
+ if(!event.isTrusted||event.isComposing)return;
+ if(event.key==='Backspace'){event.preventDefault();key(0xff08,'Backspace')}
+ if(event.key==='Enter'){event.preventDefault();paste.blur()}
+});
+document.querySelector('#digits').onclick=event=>{
+ paste.blur();const num=paste.inputMode!=='numeric';
+ paste.inputMode=num?'numeric':'text';event.currentTarget.textContent=num?'ABC':'123';paste.focus()
+};
+document.querySelector('#hide').onclick=()=>paste.blur();
+document.querySelector('#del').onclick=()=>key(0xff08,'Backspace');
 let caps=false;
 function draw(){
  const panel=document.querySelector('#keys');panel.replaceChildren();
@@ -3630,7 +3661,7 @@ function draw(){
 }
 document.querySelector('#caps').onclick=()=>{caps=!caps;draw()};draw();
 document.querySelector('#enter').onclick=()=>key(0xff0d,'Enter');document.querySelector('#backspace').onclick=()=>key(0xff08,'Backspace');document.querySelector('#tab').onclick=()=>key(0xff09,'Tab');
-for(const name of ['login','chats','save','close','focus'])document.querySelector('#'+name).onclick=()=>action(name);
+for(const name of ['login','wide','chats','save','close','focus'])document.querySelector('#'+name).onclick=()=>action(name);
 document.querySelector('#scale').onclick=()=>{if(!rfb)return;large=!large;rfb.scaleViewport=!large;rfb.clipViewport=large;rfb.dragViewport=large;document.querySelector('#scale').textContent=large?'Уместить экран':'Крупнее';notice(large?'Экран увеличен. Перетаскивайте его, чтобы увидеть нужное место.':'Весь экран помещается в окне.')};
 reconnect.onclick=()=>{if(rfb){rfb.disconnect();rfb=null}screen.replaceChildren();connect(false)};
 window.addEventListener('pagehide',()=>{if(rfb)rfb.disconnect()});
@@ -3734,7 +3765,7 @@ class AccountWebServer:
 
     async def health(self, request):
         from aiohttp import web
-        return web.json_response({'status':'ok','version':'v48-agent'})
+        return web.json_response({'status':'ok','version':'v49-mobile'})
 
     async def page(self, request):
         from aiohttp import web
@@ -3757,7 +3788,7 @@ class AccountWebServer:
             await manager.page.bring_to_front()
             token = manager.token
             remaining = max(1, int(manager.expires - time.monotonic()))
-        response = web.json_response({'message': 'Chrome готов. Войдите в OpenSooq на удалённом экране.', 'version': '46'})
+        response = web.json_response({'message': 'Chrome готов. Войдите в OpenSooq на удалённом экране.', 'version': '49'})
         response.set_cookie(self.COOKIE, token, max_age=remaining, path='/', secure=True, httponly=True, samesite='Strict')
         return response
 
@@ -3773,7 +3804,7 @@ class AccountWebServer:
         from aiohttp import web
         credential = self.check(request, origin=True)
         data = await self.request_json(request)
-        if data.get('action') not in {'login', 'chats', 'save', 'close', 'focus'}:
+        if data.get('action') not in {'login', 'wide', 'chats', 'save', 'close', 'focus'}:
             raise ValueError('Действие не поддерживается.')
         result = await asyncio.wait_for(self.service.account_login.action(credential, data), 40)
         response = web.json_response(result)
@@ -4076,7 +4107,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text('Поиск уже выполняется или приостановлен.')
         return
     if command == '/version':
-        await message.reply_text('Версия v48-agent · загрузка HTTP с резервным Chrome.')
+        await message.reply_text('Версия v49-mobile · загрузка HTTP с резервным Chrome.')
         return
     if not service.permitted(user.id):
         await handle_commands(update, context)
@@ -4438,7 +4469,7 @@ class HealthServer:
         from aiohttp import web
 
         async def health(request):
-            return web.json_response({'status': 'ok', 'version': 'parser-v48-agent'})
+            return web.json_response({'status': 'ok', 'version': 'parser-v49-mobile'})
         app = web.Application()
         app.router.add_get('/healthz', health)
         app.router.add_get('/', health)
@@ -4490,7 +4521,7 @@ def build_app(token, allowed, database):
     async def setup(app):
         service = Service(app.bot, allowed, database)
         app.bot_data['service'] = service
-        log.info('[startup] parser-v48-agent database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
+        log.info('[startup] parser-v49-mobile database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
         if os.getenv('PORT'):
             server = AccountWebServer(service)
             await server.start(int(os.environ['PORT']))
