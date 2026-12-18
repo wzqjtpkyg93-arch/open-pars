@@ -1931,7 +1931,7 @@ class RemoteChromeDesktop:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                     listener.bind(('127.0.0.1', 0))
                     self.port = listener.getsockname()[1]
-                process = await asyncio.create_subprocess_exec('x11vnc', '-norc', '-display', display, '-auth', authority, '-nolookup', '-listen', '127.0.0.1', '-allow', '127.0.0.1', '-rfbport', str(self.port), '-rfbportv6', '-1', '-no6', '-nopw', '-forever', '-shared', '-noxdamage', '-noxrecord', '-nosel', '-noshm', stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                process = await asyncio.create_subprocess_exec('x11vnc', '-norc', '-display', display, '-auth', authority, '-nolookup', '-listen', '127.0.0.1', '-allow', '127.0.0.1', '-rfbport', str(self.port), '-rfbportv6', '-1', '-no6', '-nopw', '-forever', '-shared', '-noxdamage', '-noxrecord', *(('-seldir','recv','-nosetprimary') if getattr(self,'receive_clipboard',False) else ('-nosel',)), '-noshm', stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
                 self.processes.append(process)
                 self._monitors.append(asyncio.create_task(self._observe_errors(process.stderr)))
                 await self._wait_for_vnc()
@@ -3105,6 +3105,11 @@ class AccountLogin:
     async def close(self):
         self.token=''
         self.expires=0
+        field=getattr(self,'paste_target',None)
+        self.paste_target=None
+        if field is not None:
+            with suppress(Exception):
+                await field.dispose()
         remote=getattr(self.service,'account_web',None)
         if remote:
             await remote.disconnect_viewers()
@@ -3165,6 +3170,20 @@ class AccountLogin:
                 await self.close()
                 return dict(finished=True,message='Экран закрыт. Отправка отключена.')
             await self._open()
+            if action=='filled':
+                field=getattr(self,'paste_target',None)
+                self.paste_target=None
+                if field is None:
+                    return dict(filled=False)
+                try:
+                    if time.monotonic()>self.paste_deadline or urlsplit(self.page.url).netloc!=self.country+'.opensooq.com':
+                        return dict(filled=False)
+                    return dict(filled=bool(await field.evaluate('e=>e.isConnected && e.value.length>0')))
+                except Exception:
+                    return dict(filled=False)
+                finally:
+                    with suppress(Exception):
+                        await field.dispose()
             if action=='ready':
                 if self.diag_flags:
                     raise ValueError('Ввод остановлен.')
@@ -3178,6 +3197,12 @@ class AccountLogin:
                 }''')
                 if not ok:
                     raise ValueError('Коснись пустого поля на сайте в верхнем окне и повтори.')
+                old=getattr(self,'paste_target',None)
+                if old is not None:
+                    with suppress(Exception):
+                        await old.dispose()
+                self.paste_target=await self.page.evaluate_handle('()=>document.activeElement')
+                self.paste_deadline=time.monotonic()+10
                 return dict(ready=True)
             await self.collect_flags()
             if self.diag_flags:
@@ -3189,7 +3214,7 @@ class AccountLogin:
                             break
                         await asyncio.sleep(.4)
                     else:
-                        raise ValueError('Не вижу загруженные чаты. Открой Chats на английском, дождись списка и нажми «Сохранить вход».')
+                        raise ValueError('Не вижу загруженные чаты. Открой Chats на английском, дождись списка и нажми «Сохранить».')
                 elif urlsplit(self.page.url).path.rstrip('/')!='/en' or not await signed_in(self.page,self.country):
                     raise ValueError('Нажми «Чаты», дождись списка диалогов и сохрани вход.')
                 if not self.authorized(authorization):
@@ -3202,7 +3227,7 @@ class AccountLogin:
             if action in ('login','wide','chats'):
                 await self.navigate(action)
             await self.page.bring_to_front()
-            return dict(message='После входа открой «Чаты» и нажми «Сохранить вход».')
+            return dict(message='После входа открой «Чаты» и нажми «Сохранить».')
 
     async def command(self,msg,cmd):
         async with self.lock:
@@ -3238,7 +3263,7 @@ class AccountLogin:
             self.expires=time.monotonic()+900
             self.note='Ожидаю ручной вход. Отправка выключена.'
             keyboard=InlineKeyboardMarkup([[InlineKeyboardButton('Открыть мобильный вход',url=origin+'/account#'+self.token)]])
-            await msg.reply_text(COUNTRY_LABELS[country]+' · Личная ссылка на 15 минут. Не пересылай её. В своём серверном Chrome проверь адрес OpenSooq, войди на сайте, открой «Чаты» и нажми «Сохранить вход». Профиль остаётся на диске Render. Пароль в Telegram не отправляй.',reply_markup=keyboard,protect_content=True)
+            await msg.reply_text(COUNTRY_LABELS[country]+' · Личная ссылка на 15 минут. Не пересылай её. В своём серверном Chrome проверь адрес OpenSooq, войди на сайте, открой «Чаты» и нажми «Сохранить». Профиль остаётся на диске Render. Пароль в Telegram не отправляй.',reply_markup=keyboard,protect_content=True)
 
 def chats_url(value):
     u=urlsplit(value)
@@ -3489,6 +3514,7 @@ class PersistentOpenSooqBrowser:
         self._file_lock=None
         self.desktop=RemoteChromeDesktop()
         self.desktop.width=520
+        self.desktop.receive_clipboard=True
         self.startup_stage='idle'
         self.startup_issue=''
         self.on_blocked=None
@@ -3604,31 +3630,47 @@ class PersistentOpenSooqBrowser:
 ACCOUNT_PAGE = r'''<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="referrer" content="no-referrer"><title>Chrome · OpenSooq</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#111724;color:#eef2fa;font:16px system-ui}main{max-width:1100px;margin:auto;padding:12px}h1{font-size:22px;margin:8px 0}p{line-height:1.4}button,input{font:inherit;border:1px solid #627089;border-radius:9px;padding:11px}button{background:#2367d9;color:white;margin:4px 2px;min-height:44px}button:disabled{opacity:.45}button.secondary{background:#26344d}input{width:100%;background:#1a263d;color:white}#status{white-space:pre-wrap;padding:10px;border-radius:8px;background:#1c2940;min-height:44px}#desktop{width:100%;height:min(72vh,900px);min-height:300px;background:#080b11;overflow:hidden;border:1px solid #506077;border-radius:8px}small{display:block;color:#becadd;line-height:1.4;margin:8px 0}.row{display:flex;flex-wrap:wrap;gap:3px}.row button{flex:1}#reconnect{display:none}#keyboard-box{margin-top:12px}a{color:#9ec0ff}
-main{max-width:540px;padding:8px 10px 24px}#desktop{height:min(70svh,895px);min-height:290px}#status{margin:5px 0;font-size:14px;padding:6px;min-height:30px}.row button{padding:6px 3px;font-size:14px;margin:2px 0}#keyboard-box{margin-top:5px}#paste{font-size:17px;border-color:#85adff}#paste:focus{outline:2px solid #87c6ff}summary{padding:12px 0;color:#9ec0ff}h1{font-size:17px;margin:4px 0}#entry{position:sticky;bottom:0;background:#111724;padding:5px 0 max(5px,env(safe-area-inset-bottom))}#entry small{margin:3px 0}
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:#0b111c;color:#f5f7fb;font:15px system-ui;color-scheme:dark}
+main{position:absolute;top:var(--offset,0px);left:0;right:0;margin:auto;max-width:760px;height:var(--vh,100dvh);display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,input{font:inherit;min-height:44px;border:0;border-radius:12px;padding:8px 12px;color:inherit;min-width:0}button{background:#233149;cursor:pointer;font-weight:600;touch-action:manipulation}button:disabled{opacity:.42}button:active{background:#425879}
+nav,footer,.row{display:flex;align-items:center;gap:6px;padding:6px 8px}nav b{flex:1;font-size:14px}nav small{display:block;color:#9eb3cd;font-weight:400;font-size:12px}
+footer button,.row button{flex:1;padding:8px 4px}#save,#apply{background:#2569e7}#toggle{background:#d7e7ff;color:#0f326b}
+#status{padding:4px 10px 8px;color:#c1d5ed;font-size:13px;overflow:auto;max-height:22vh}
+#frame{flex:1;min-height:0;overflow:auto;background:#05090f;overscroll-behavior:contain}
+#desktop{width:100%;height:100%;margin:auto}#frame.zoom #desktop{width:100%;height:100%}
+#entry,#more{padding:8px;background:#172236;overflow:auto;max-height:46%;border-radius:16px 16px 0 0}
+#entry .row,#more .row{padding:3px 0}#paste{width:100%;font-size:17px;background:#091322;border:1px solid #799bc8}
+#feedback,#more p{font-size:14px;line-height:1.35;color:#c6d9f3;margin:5px 0}#apply{flex:2}#close{color:#ffb6ad}
+#keys{display:flex;flex-wrap:wrap;gap:3px}summary{padding:12px}
+[hidden]{display:none!important}
+@media(max-height:500px){nav{display:none}#status{padding:2px 6px;max-height:44px}#entry{max-height:65%}footer{padding:3px}}
 </style></head><body><main>
-<h1>OpenSooq · Chrome на твоём сервере</h1>
-<div class="row"><button id="login" data-control>Мобильный</button><button id="chats" data-control>Чаты</button><button id="save" data-control>Сохранить вход</button></div>
-<p id="status" role="status" aria-live="polite">Подключаем удалённый экран…</p>
-<button id="reconnect" class="secondary">Подключить экран снова</button>
-<div id="desktop" aria-label="Удалённый экран Chrome"></div>
-<div id="entry"><small>Проверь адрес OpenSooq и коснись нужного поля в Chrome. Клавиши передаются на твой Render.</small>
-<input data-control id="paste" type="password" aria-label="Удалённая клавиатура" placeholder="Клавиатура iPhone · Вставить" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
-<div class="row"><button id="digits" class="secondary" data-control>123</button><button id="del" class="secondary" data-control>⌫</button><button id="apply" data-control>Ввести</button></div><small id="feedback" role="status">Вставь текст в поле выше и нажми «Ввести».</small></div>
-<div class="row"><button id="wide" class="secondary" data-control>Версия ПК</button><button id="scale" class="secondary" data-control>Крупнее</button><button id="focus" class="secondary" data-control>К вкладке</button><button id="close" class="secondary">Закрыть</button></div>
-<small>Меняй версию до ввода данных. Обе кнопки заново откроют главную страницу. После входа нажми «Чаты», дождись списка и нажми «Сохранить вход».</small>
-<details id="keyboard-box"><summary>Запасная экранная клавиатура</summary>
-<div id="keys" style="display:flex;flex-wrap:wrap;gap:3px"></div>
+<nav><b>OpenSooq<small>Удалённый Chrome · Render</small></b><button id="scale" data-control>Крупнее</button><button id="menu">Ещё</button></nav>
+<div id="status" role="status">Подключаю экран…</div>
+<button id="reconnect" style="display:none">Подключить снова</button>
+<div id="frame"><div id="desktop" aria-label="Удалённый Chrome"></div></div>
+<section id="more" hidden>
+<div class="row"><button id="login" data-control>Мобильный</button><button id="wide" data-control>Версия ПК</button></div>
+<p>Переключение открывает главную заново. Ссылка личная, действует 15 минут.</p>
+<div class="row"><button id="focus" data-control>К вкладке</button><button id="close">Закрыть доступ</button></div>
+<details><summary>Запасные клавиши</summary><div id="keys"></div>
 <div class="row"><button id="caps">Aa</button><button id="enter">Enter</button><button id="backspace">⌫</button><button id="tab">Tab</button></div></details>
-<small>Ссылка действует 15 минут. Не отправляй данные входа в Telegram. Не пересылайте ссылку. Если OpenSooq просит подождать, ввод останавливается. Само подключение браузера сообщений не отправляет.</small>
-</main><script type="module">
+</section>
+<section id="entry" hidden>
+<div id="feedback" role="status">Проверь адрес OpenSooq. Вставь одну строку для передачи в удалённый Chrome на Render.</div>
+<input data-control id="paste" type="password" placeholder="Удерживай → Вставить" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Текст для удалённого браузера">
+<div class="row"><button id="digits" data-control>123</button><button id="del" data-control>Стереть</button><button id="apply" data-control>Ввести</button></div>
+</section>
+<footer><button id="toggle" data-control>Вставка</button><button id="chats" data-control>Чаты</button><button id="save" data-control>Сохранить</button></footer>
+</main>
+<script type="module">
 'use strict';
 const token=location.hash.slice(1);history.replaceState(null,'','/account');
 const status=document.querySelector('#status'),screen=document.querySelector('#desktop'),reconnect=document.querySelector('#reconnect');
 let rfb=null,connected=false,ended=false,paused=false,actionPending=false,large=false,connecting=false,lastStartError='';
 function notice(text){status.textContent=text}
-function controls(){document.querySelectorAll('[data-control]').forEach(button=>button.disabled=ended||paused||actionPending||!connected);document.querySelector('#close').disabled=ended||actionPending}
-function blank(){paste.value="";if(rfb){rfb.viewOnly=true;rfb.disconnect();rfb=null}connected=false;screen.replaceChildren();controls()}
+function controls(){document.querySelectorAll('[data-control]').forEach(button=>button.disabled=ended||paused||actionPending||!connected);document.querySelector('#close').disabled=ended||actionPending;document.querySelector('#menu').disabled=ended||actionPending}
+function blank(){wipe();closePanels();if(rfb){rfb.viewOnly=true;rfb.disconnect();rfb=null}connected=false;screen.replaceChildren();controls()}
 function finish(text){ended=true;blank();reconnect.style.display='none';notice(text+(lastStartError?'\n\nОшибка запуска: '+lastStartError:''))}
 async function request(path,body,initial=false){
  const headers={};if(body)headers['Content-Type']='application/json';if(token)headers.Authorization='Bearer '+token;
@@ -3646,49 +3688,83 @@ async function connect(initial=false){
   const address=new URL('/account-api/desktop',location.href);address.protocol=location.protocol==='https:'?'wss:':'ws:';
   rfb=new RFB(screen,address.href,{shared:true});rfb.scaleViewport=true;rfb.resizeSession=false;rfb.qualityLevel=6;rfb.compressionLevel=2;
   const current=rfb;
-  rfb.addEventListener('connect',()=>{if(rfb!==current)return;connected=true;lastStartError='';controls();notice(info.message)});
-  rfb.addEventListener('disconnect',()=>{if(rfb!==current)return;clearBuffer();rfb=null;connected=false;screen.replaceChildren();controls();if(!ended&&!paused){notice('Экран отключился. Ввод автоматически не повторяется. Можно подключить экран снова.');reconnect.style.display='inline-block'}});
+  rfb.addEventListener('connect',()=>{if(rfb!==current)return;connected=true;lastStartError='';large=false;el('scale').textContent='Крупнее';controls();notice('Коснись поля на сайте, затем нажми «Вставка».')});
+  rfb.addEventListener('disconnect',()=>{if(rfb!==current)return;wipe();closePanels();rfb=null;connected=false;screen.replaceChildren();controls();if(!ended&&!paused){notice('Экран отключился. Ввод автоматически не повторяется. Можно подключить экран снова.');reconnect.style.display='inline-block'}});
   rfb.addEventListener('securityfailure',()=>{if(rfb!==current)return;connected=false;controls();notice('Не удалось подключить удалённый экран. Отправьте /account_diag.')});
  }catch(error){if(!ended){lastStartError=error.name==='AbortError'?'Сервер не успел ответить. Повторного входа или ввода не было. Отправьте /account_diag.':error.message;notice(lastStartError);reconnect.style.display='inline-block'}}finally{connecting=false;controls()}
 }
 async function action(name,extra={}){
  if(ended||actionPending||(paused&&name!=='close'))return;actionPending=true;controls();
- clearBuffer();const previous=rfb;if(previous)previous.viewOnly=true;
+ closePanels();const previous=rfb;if(previous)previous.viewOnly=true;
  try{const result=await request('/account-api/action',{action:name,...extra});if(result.finished){finish(result.message);return}notice(result.message||'Проверьте экран Chrome.')}
  catch(error){if(!ended)notice(error.name==='AbortError'?'Результат действия неизвестен. Проверьте экран; автоматического повтора нет.':error.message)}
  finally{actionPending=false;if(rfb&&connected&&!paused&&!ended)rfb.viewOnly=false;controls()}
 }
 function key(symbol,code){if(connected&&!ended&&!paused&&!actionPending&&rfb)rfb.sendKey(symbol,code)}
 
-const paste=document.querySelector('#paste');
-const feedback=document.querySelector('#feedback');
-function clearBuffer(){paste.value='';feedback.textContent='Вставь текст и нажми «Ввести».'}
-window.addEventListener('pagehide',clearBuffer);
-paste.addEventListener('input',()=>{feedback.textContent=paste.value?'Текст готов. Нажми «Ввести».':'Поле пустое.'});
-paste.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();paste.blur()}});
-document.querySelector('#digits').onclick=event=>{
- paste.blur();const num=paste.inputMode!=='numeric';
- paste.inputMode=num?'numeric':'text';event.currentTarget.textContent=num?'ABC':'123';paste.focus()
+const el=id=>document.getElementById(id);
+const paste=el('paste'), feedback=el('feedback'), entry=el('entry'), more=el('more');
+function fit(){
+ const v=window.visualViewport;
+ document.documentElement.style.setProperty('--vh',(v?.height||innerHeight)+'px');
+ document.documentElement.style.setProperty('--offset',(v?.offsetTop||0)+'px');
+}
+window.visualViewport?.addEventListener('resize',fit);
+window.visualViewport?.addEventListener('scroll',fit);
+window.addEventListener('resize',fit);fit();
+function clearBuffer(){paste.value='';feedback.textContent='Вставь строку для передачи на твой сервер Render.'}
+function closePanels(){
+ clearBuffer();paste.blur();entry.hidden=more.hidden=true;
+ el('toggle').textContent='Вставка';el('menu').textContent='Ещё'
+}
+el('menu').onclick=()=>{const show=more.hidden;closePanels();more.hidden=!show;if(show)el('menu').textContent='Готово'};
+el('toggle').onclick=()=>{
+ if(actionPending)return;
+ const show=entry.hidden;closePanels();
+ if(show){entry.hidden=false;el('toggle').textContent='Скрыть';paste.focus({preventScroll:true})}
 };
-document.querySelector('#del').onclick=()=>{if(paste.value)clearBuffer();else key(0xff08,'Backspace')};
-document.querySelector('#apply').onclick=async()=>{
+el('digits').onclick=e=>{
+ paste.blur();const num=paste.inputMode!=='numeric';paste.inputMode=num?'numeric':'text';
+ e.currentTarget.textContent=num?'ABC':'123';paste.focus({preventScroll:true})
+};
+el('del').onclick=()=>{clearBuffer();paste.focus()};
+paste.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();paste.blur()}};
+paste.oninput=()=>feedback.textContent=paste.value?'Нажми «Ввести». Отправку на сайте подтверждаешь сам.':'Поле пустое.';
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+let pendingClip=null;
+function wipe(){
+ const current=pendingClip;pendingClip=null;
+ if(current){try{current.clipboardPasteFrom(' ')}catch{}}
+}
+window.addEventListener('pagehide',()=>{wipe();closePanels()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){wipe();closePanels()}});
+el('apply').onclick=async()=>{
  if(!connected||ended||paused||actionPending||!rfb)return;
  if(!paste.value||paste.value.length>200||/[\x00-\x1f\x7f-\x9f]/.test(paste.value)){
-    feedback.textContent='Вставь одну строку до 200 символов.';return
+    feedback.textContent='Нужна одна строка до 200 символов.';return
  }
  const session=rfb;
- actionPending=true;controls();session.viewOnly=true;
+ const alive=()=>rfb===session&&connected&&!ended&&!paused&&!document.hidden&&!entry.hidden;
+ actionPending=true;paste.blur();controls();screen.inert=true;
  try{
+   feedback.textContent='Проверяю выбранное поле…';
    const result=await request('/account-api/action',{action:'ready'});
-   if(!result.ready||rfb!==session||!connected||ended||paused||document.hidden)throw Error('Проверь подключение и поле.');
-   session.viewOnly=false;
-   for(const c of paste.value){
-     const n=c.codePointAt(0);
-     session.sendKey(n<256?n:0x01000000+n,'Unidentified');
-   }
-   clearBuffer();feedback.textContent='Проверь результат в OpenSooq. Next нажми на сайте.'
- }catch(err){feedback.textContent=err.message||'Проверь выбранное поле.'}
- finally{actionPending=false;if(rfb===session&&connected&&!paused&&!ended)session.viewOnly=false;controls()}
+   if(!result.ready||!alive()||!paste.value)throw Error('Проверь подключение и поле.');
+   pendingClip=session;
+   session.clipboardPasteFrom(paste.value);
+   paste.value='';
+   await delay(240);
+   if(!alive()||pendingClip!==session)throw Error('Вставка прервана.');
+   session.sendKey(0xffe3,'ControlLeft',true);
+   try{session.sendKey(0x76,'KeyV')}finally{session.sendKey(0xffe3,'ControlLeft',false)}
+   feedback.textContent='Проверяю результат…';
+   await delay(450);wipe();
+   if(!alive())return;
+   const check=await request('/account-api/action',{action:'filled'});
+   if(!check.filled)throw Error('Вставку не удалось подтвердить. Проверь поле. Повтора не было.');
+   closePanels();notice('Поле заполнено. Проверь результат на сайте.');
+ }catch(err){feedback.textContent=err.message||'Проверь поле в Chrome.'}
+ finally{wipe();actionPending=false;screen.inert=false;controls()}
 };
 let caps=false;
 function draw(){
@@ -3702,7 +3778,14 @@ function draw(){
 document.querySelector('#caps').onclick=()=>{caps=!caps;draw()};draw();
 document.querySelector('#enter').onclick=()=>key(0xff0d,'Enter');document.querySelector('#backspace').onclick=()=>key(0xff08,'Backspace');document.querySelector('#tab').onclick=()=>key(0xff09,'Tab');
 for(const name of ['login','wide','chats','save','close','focus'])document.querySelector('#'+name).onclick=()=>action(name);
-document.querySelector('#scale').onclick=()=>{if(!rfb)return;large=!large;rfb.scaleViewport=!large;rfb.clipViewport=large;rfb.dragViewport=large;document.querySelector('#scale').textContent=large?'Уместить экран':'Крупнее';notice(large?'Экран увеличен. Перетаскивайте его, чтобы увидеть нужное место.':'Весь экран помещается в окне.')};
+el('scale').onclick=()=>{
+ if(!rfb)return;
+ large=!large;
+ el('frame').classList.toggle('zoom',large);
+ rfb.clipViewport=large;rfb.scaleViewport=!large;rfb.dragViewport=large;
+ el('scale').textContent=large?'Уместить':'Крупнее';
+ notice(large?'Перетаскивай экран пальцем. Для нажатия коснись без движения.':'Выбери поле сайта, затем нажми «Вставка».')
+};
 reconnect.onclick=()=>{if(rfb){rfb.disconnect();rfb=null}screen.replaceChildren();connect(false)};
 window.addEventListener('pagehide',()=>{paste.value='';if(rfb)rfb.disconnect()});
 setInterval(async()=>{if(ended||connecting)return;try{const state=await request('/account-api/state');if(state.paused&&!paused){paused=true;blank();notice(state.message);reconnect.style.display='none'}}catch{}},2500);
@@ -3805,7 +3888,7 @@ class AccountWebServer:
 
     async def health(self, request):
         from aiohttp import web
-        return web.json_response({'status':'ok','version':'v50-mobile'})
+        return web.json_response({'status':'ok','version':'v51-touch'})
 
     async def page(self, request):
         from aiohttp import web
@@ -3828,7 +3911,7 @@ class AccountWebServer:
             await manager.page.bring_to_front()
             token = manager.token
             remaining = max(1, int(manager.expires - time.monotonic()))
-        response = web.json_response({'message': manager.note, 'version': '50'})
+        response = web.json_response({'message': manager.note, 'version': '51'})
         response.set_cookie(self.COOKIE, token, max_age=remaining, path='/', secure=True, httponly=True, samesite='Strict')
         return response
 
@@ -3844,7 +3927,7 @@ class AccountWebServer:
         from aiohttp import web
         credential = self.check(request, origin=True)
         data = await self.request_json(request)
-        if data.get('action') not in {'login', 'wide', 'chats', 'save', 'close', 'focus', 'ready'}:
+        if data.get('action') not in {'login', 'wide', 'chats', 'save', 'close', 'focus', 'ready', 'filled'}:
             raise ValueError('Действие не поддерживается.')
         result = await asyncio.wait_for(self.service.account_login.action(credential, data), 40)
         response = web.json_response(result)
@@ -4147,7 +4230,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text('Поиск уже выполняется или приостановлен.')
         return
     if command == '/version':
-        await message.reply_text('Версия v50-mobile · загрузка HTTP с резервным Chrome.')
+        await message.reply_text('Версия v51-touch · загрузка HTTP с резервным Chrome.')
         return
     if not service.permitted(user.id):
         await handle_commands(update, context)
@@ -4509,7 +4592,7 @@ class HealthServer:
         from aiohttp import web
 
         async def health(request):
-            return web.json_response({'status': 'ok', 'version': 'parser-v50-mobile'})
+            return web.json_response({'status': 'ok', 'version': 'parser-v51-touch'})
         app = web.Application()
         app.router.add_get('/healthz', health)
         app.router.add_get('/', health)
@@ -4561,7 +4644,7 @@ def build_app(token, allowed, database):
     async def setup(app):
         service = Service(app.bot, allowed, database)
         app.bot_data['service'] = service
-        log.info('[startup] parser-v50-mobile database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
+        log.info('[startup] parser-v51-touch database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
         if os.getenv('PORT'):
             server = AccountWebServer(service)
             await server.start(int(os.environ['PORT']))
