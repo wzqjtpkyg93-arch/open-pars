@@ -3080,10 +3080,10 @@ class AccountLogin:
         self.page=None
         self.token=''
         self.expires=0
-        self.country='kw'
+        self.country='sa'
         self.diag_flags=set()
         self.enabled=False
-        self.note='Подключи аккаунт через /account kw.'
+        self.note='Подключи аккаунт через /account sa.'
         service.db.executescript("""
         CREATE TABLE IF NOT EXISTS chat_targets(owner INTEGER,token TEXT,ad TEXT,seller_id TEXT,name TEXT,PRIMARY KEY(owner,token));
         CREATE TABLE IF NOT EXISTS picture_actions(owner INTEGER,token TEXT,uid TEXT,ref TEXT UNIQUE,caption TEXT,used INTEGER DEFAULT 0,PRIMARY KEY(owner,token,uid));
@@ -3112,10 +3112,44 @@ class AccountLogin:
 
     async def _open(self):
         if self.page is None or self.page.is_closed():
-            _,page=await self.service.account_browser.get_page()
-            await page.set_viewport_size(dict(width=412,height=720))
-            await page.goto('https://'+self.country+'.opensooq.com/en',wait_until='domcontentloaded',timeout=30000)
+            ctx,page=await self.service.account_browser.get_page()
             self.page=page
+            try:
+                await self.navigate('login')
+            except BaseException:
+                self.page=None
+                raise
+
+    async def navigate(self,mode):
+        page=self.page
+        mobile=mode=='login'
+        host='my.opensooq.com' if mode=='chats' else self.country+'.opensooq.com'
+        url='https://'+host+('/chats' if mode=='chats' else '/en')
+        profile=self.service.account_browser.pw.devices['Pixel 7']
+        cdp=await page.context.new_cdp_session(page)
+        if getattr(self,'emulator',None):
+            with suppress(Exception):
+                await self.emulator.detach()
+        self.emulator=cdp
+        await page.set_viewport_size(dict(width=412,height=720) if mobile else dict(width=1000,height=760))
+        if mobile:
+            await cdp.send('Emulation.setDeviceMetricsOverride',dict(width=412,height=720,deviceScaleFactor=1,mobile=True,screenWidth=412,screenHeight=720))
+            await cdp.send('Emulation.setTouchEmulationEnabled',dict(enabled=True,maxTouchPoints=5))
+            await cdp.send('Emulation.setUserAgentOverride',dict(userAgent=profile['user_agent'],platform='Linux armv8l',userAgentMetadata=dict(brands=[],fullVersionList=[],platform='Android',platformVersion='14.0.0',architecture='',model='Pixel 7',mobile=True)))
+        response=await page.goto(url,wait_until='domcontentloaded',timeout=30000)
+        if not response or response.status!=200 or response.headers.get('x-amzn-waf-action'):
+            raise ValueError('OpenSooq не вернул страницу. Вход не подтверждён.')
+        if urlsplit(page.url).netloc!=host or urlsplit(page.url).scheme!='https':
+            raise ValueError('Ожидался '+host+'. Сайт перенаправил в другой раздел. Проверь страну и вход.')
+        if mobile:
+            try:
+                await page.wait_for_function('''()=> /Mobile/.test(navigator.userAgent) && navigator.maxTouchPoints>0 &&
+                    innerWidth<=450 && document.documentElement.scrollWidth<=innerWidth+8 &&
+                    !!document.querySelector('meta[name=viewport]')''',timeout=6000)
+            except Exception:
+                self.note=host+' · мобильная разметка не подтверждена. Проверь /account_diag.'
+                raise ValueError(self.note) from None
+            self.note=host+' · мобильное окно и сенсорный ввод проверены. Вход ещё не сохранён.'
 
     async def collect_flags(self,force=False):
         if self.page and not self.page.is_closed():
@@ -3131,6 +3165,20 @@ class AccountLogin:
                 await self.close()
                 return dict(finished=True,message='Экран закрыт. Отправка отключена.')
             await self._open()
+            if action=='ready':
+                if self.diag_flags:
+                    raise ValueError('Ввод остановлен.')
+                await self.page.bring_to_front()
+                if urlsplit(self.page.url).netloc!=self.country+'.opensooq.com':
+                    raise ValueError('Проверь адрес вкладки. Ожидался '+self.country+'.opensooq.com')
+                ok=await self.page.evaluate('''() => {
+                   const e=document.activeElement;
+                   return document.hasFocus() && e instanceof HTMLInputElement && ['tel','text','number','password','email'].includes(e.type)
+                     && !e.disabled && !e.readOnly && e.getClientRects().length>0 && !e.value;
+                }''')
+                if not ok:
+                    raise ValueError('Коснись пустого поля на сайте в верхнем окне и повтори.')
+                return dict(ready=True)
             await self.collect_flags()
             if self.diag_flags:
                 raise ValueError('OpenSooq ограничил доступ. Отправка отключена.')
@@ -3151,12 +3199,8 @@ class AccountLogin:
                 self.note='Профиль подключён. Настрой сообщения в /phrases. Диалоги — /dialogs.'
                 await self.close()
                 return dict(finished=True,message=self.note)
-            if action in ('login','wide'):
-                await self.page.set_viewport_size(dict(width=412,height=720) if action=='login' else dict(width=1000,height=760))
-                await self.page.goto('https://'+self.country+'.opensooq.com/en',wait_until='domcontentloaded')
-            elif action=='chats':
-                await self.page.set_viewport_size(dict(width=1000,height=760))
-                await self.page.goto('https://my.opensooq.com/chats',wait_until='domcontentloaded')
+            if action in ('login','wide','chats'):
+                await self.navigate(action)
             await self.page.bring_to_front()
             return dict(message='После входа открой «Чаты» и нажми «Сохранить вход».')
 
@@ -3165,6 +3209,11 @@ class AccountLogin:
             if cmd in ('/account_diag','/chatstatus'):
                 await msg.reply_text(self.note)
                 return
+            args=msg.text.split()
+            if cmd=='/account' and len(args)==1:
+                return await msg.reply_text('Вход на телефоне открывает саудовский OpenSooq напрямую. Сеанс остаётся на телефоне. Для автоответов нужен отдельный вход в браузере бота через /account sa.',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('🇸🇦 OpenSooq на телефоне',url='https://sa.opensooq.com/en')]]))
+            if cmd=='/account' and (len(args)!=2 or args[1].lower() not in COUNTRIES):
+                raise ValueError('Пример команды /account sa')
             agent_stop(self.service.db,reason='Открыто управление аккаунтом. Ответы остановлены.')
             if cmd=='/account_off':
                 self.enabled=False
@@ -3174,10 +3223,9 @@ class AccountLogin:
                 self.note='Отправка выключена. Профиль остаётся на диске. Для выхода используй меню OpenSooq.'
                 await msg.reply_text(self.note)
                 return
-            args=msg.text.split()
-            country=args[1].lower() if len(args)==2 else 'kw'
+            country=args[1].lower()
             if country not in COUNTRIES or len(args)>2:
-                raise ValueError('Пример команды /account kw')
+                raise ValueError('Пример команды /account sa')
             origin=account_origin()
             if not getattr(self.service,'account_web',None) or not (self.service.account_web.assets/'core/rfb.js').is_file():
                 raise ValueError('Нужны Web Service с PORT и noVNC в /opt/novnc. Проверь Dockerfile.')
@@ -3271,7 +3319,7 @@ async def send_picture(service,ref):
         return 'Сейчас идёт другая операция. Фото не отправлено.'
     async with login.lock:
         if not login.enabled or login.token or not login.marker.is_file() or service.closing:
-            return 'Подключи профиль через /account kw или /account ae.'
+            return 'Подключи профиль через /account sa или /account ae.'
         db=service.db
         row=db.execute("""SELECT p.file,p.uid,d.caption,d.used,d.token,r.ad,r.seller_id,r.name,i.url,i.title
           FROM picture_actions d JOIN mobile_photos p USING(owner,token,uid)
@@ -3369,7 +3417,7 @@ async def send_greeting(service,token,automatic=False):
         return 'Аккаунт занят. Повтор не поставлен в очередь.'
     async with login.lock:
         if not login.enabled or login.token or service.closing or not login.marker.is_file():
-            return 'Сначала подключи профиль через /account kw или /account ae.'
+            return 'Сначала подключи профиль через /account sa или /account ae.'
         row=service.db.execute('SELECT i.url,c.seller FROM mobile_items i JOIN iphone_contacts c USING(owner,token) WHERE owner=? AND token=?',(ADMIN_ID,token)).fetchone()
         if not row:
             return 'Нет подтверждённой ссылки на продавца. Отправка отменена.'
@@ -3566,7 +3614,7 @@ main{max-width:540px;padding:8px 10px 24px}#desktop{height:min(70svh,895px);min-
 <div id="desktop" aria-label="Удалённый экран Chrome"></div>
 <div id="entry"><small>Проверь адрес OpenSooq и коснись нужного поля в Chrome. Клавиши передаются на твой Render.</small>
 <input data-control id="paste" type="password" aria-label="Удалённая клавиатура" placeholder="Клавиатура iPhone · Вставить" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
-<div class="row"><button id="digits" class="secondary" data-control>123</button><button id="del" class="secondary" data-control>⌫</button><button id="hide" class="secondary">Скрыть</button></div></div>
+<div class="row"><button id="digits" class="secondary" data-control>123</button><button id="del" class="secondary" data-control>⌫</button><button id="apply" data-control>Ввести</button></div><small id="feedback" role="status">Вставь текст в поле выше и нажми «Ввести».</small></div>
 <div class="row"><button id="wide" class="secondary" data-control>Версия ПК</button><button id="scale" class="secondary" data-control>Крупнее</button><button id="focus" class="secondary" data-control>К вкладке</button><button id="close" class="secondary">Закрыть</button></div>
 <small>Меняй версию до ввода данных. Обе кнопки заново откроют главную страницу. После входа нажми «Чаты», дождись списка и нажми «Сохранить вход».</small>
 <details id="keyboard-box"><summary>Запасная экранная клавиатура</summary>
@@ -3580,7 +3628,7 @@ const status=document.querySelector('#status'),screen=document.querySelector('#d
 let rfb=null,connected=false,ended=false,paused=false,actionPending=false,large=false,connecting=false,lastStartError='';
 function notice(text){status.textContent=text}
 function controls(){document.querySelectorAll('[data-control]').forEach(button=>button.disabled=ended||paused||actionPending||!connected);document.querySelector('#close').disabled=ended||actionPending}
-function blank(){if(rfb){rfb.viewOnly=true;rfb.disconnect();rfb=null}connected=false;screen.replaceChildren();controls()}
+function blank(){paste.value="";if(rfb){rfb.viewOnly=true;rfb.disconnect();rfb=null}connected=false;screen.replaceChildren();controls()}
 function finish(text){ended=true;blank();reconnect.style.display='none';notice(text+(lastStartError?'\n\nОшибка запуска: '+lastStartError:''))}
 async function request(path,body,initial=false){
  const headers={};if(body)headers['Content-Type']='application/json';if(token)headers.Authorization='Bearer '+token;
@@ -3593,19 +3641,19 @@ async function request(path,body,initial=false){
 async function connect(initial=false){
  if(connecting||ended||paused)return;connecting=true;reconnect.style.display='none';
  try{
-  await request('/account-api/connect',{action:'connect'},true);
+  const info=await request('/account-api/connect',{action:'connect'},true);
   const {default:RFB}=await import('/account-assets/core/rfb.js');
   const address=new URL('/account-api/desktop',location.href);address.protocol=location.protocol==='https:'?'wss:':'ws:';
   rfb=new RFB(screen,address.href,{shared:true});rfb.scaleViewport=true;rfb.resizeSession=false;rfb.qualityLevel=6;rfb.compressionLevel=2;
   const current=rfb;
-  rfb.addEventListener('connect',()=>{if(rfb!==current)return;connected=true;lastStartError='';controls();notice('Chrome подключён. Войдите в OpenSooq на его экране.')});
-  rfb.addEventListener('disconnect',()=>{if(rfb!==current)return;rfb=null;connected=false;screen.replaceChildren();controls();if(!ended&&!paused){notice('Экран отключился. Ввод автоматически не повторяется. Можно подключить экран снова.');reconnect.style.display='inline-block'}});
+  rfb.addEventListener('connect',()=>{if(rfb!==current)return;connected=true;lastStartError='';controls();notice(info.message)});
+  rfb.addEventListener('disconnect',()=>{if(rfb!==current)return;clearBuffer();rfb=null;connected=false;screen.replaceChildren();controls();if(!ended&&!paused){notice('Экран отключился. Ввод автоматически не повторяется. Можно подключить экран снова.');reconnect.style.display='inline-block'}});
   rfb.addEventListener('securityfailure',()=>{if(rfb!==current)return;connected=false;controls();notice('Не удалось подключить удалённый экран. Отправьте /account_diag.')});
  }catch(error){if(!ended){lastStartError=error.name==='AbortError'?'Сервер не успел ответить. Повторного входа или ввода не было. Отправьте /account_diag.':error.message;notice(lastStartError);reconnect.style.display='inline-block'}}finally{connecting=false;controls()}
 }
 async function action(name,extra={}){
  if(ended||actionPending||(paused&&name!=='close'))return;actionPending=true;controls();
- const previous=rfb;if(previous)previous.viewOnly=true;
+ clearBuffer();const previous=rfb;if(previous)previous.viewOnly=true;
  try{const result=await request('/account-api/action',{action:name,...extra});if(result.finished){finish(result.message);return}notice(result.message||'Проверьте экран Chrome.')}
  catch(error){if(!ended)notice(error.name==='AbortError'?'Результат действия неизвестен. Проверьте экран; автоматического повтора нет.':error.message)}
  finally{actionPending=false;if(rfb&&connected&&!paused&&!ended)rfb.viewOnly=false;controls()}
@@ -3613,43 +3661,35 @@ async function action(name,extra={}){
 function key(symbol,code){if(connected&&!ended&&!paused&&!actionPending&&rfb)rfb.sendKey(symbol,code)}
 
 const paste=document.querySelector('#paste');
-function typeRemote(chars){
- if(!connected||ended||paused||actionPending||!rfb)return;
- if(!chars||chars.length>200||/[\x00-\x1f\x7f-\x9f]/.test(chars)){
-   notice('Нужна одна строка до 200 символов.');return;
- }
- for(const char of chars){
-    const c=char.codePointAt(0);
-    key(c<256?c:0x01000000+c,'Unidentified');
- }
-}
-paste.addEventListener('paste',event=>{
- const chars=event.clipboardData?.getData('text/plain');
- if(!event.isTrusted||!chars)return;
- event.preventDefault();paste.value='';typeRemote(chars);
-});
-paste.addEventListener('input',event=>{
- if(event.isComposing)return;
- const chars=paste.value;
- paste.value='';
- if(event.isTrusted&&chars)typeRemote(chars);
-});
-paste.addEventListener('compositionend',event=>{
- const chars=paste.value;
- paste.value='';
- if(event.isTrusted&&chars)typeRemote(chars);
-});
-paste.addEventListener('keydown',event=>{
- if(!event.isTrusted||event.isComposing)return;
- if(event.key==='Backspace'){event.preventDefault();key(0xff08,'Backspace')}
- if(event.key==='Enter'){event.preventDefault();paste.blur()}
-});
+const feedback=document.querySelector('#feedback');
+function clearBuffer(){paste.value='';feedback.textContent='Вставь текст и нажми «Ввести».'}
+window.addEventListener('pagehide',clearBuffer);
+paste.addEventListener('input',()=>{feedback.textContent=paste.value?'Текст готов. Нажми «Ввести».':'Поле пустое.'});
+paste.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();paste.blur()}});
 document.querySelector('#digits').onclick=event=>{
  paste.blur();const num=paste.inputMode!=='numeric';
  paste.inputMode=num?'numeric':'text';event.currentTarget.textContent=num?'ABC':'123';paste.focus()
 };
-document.querySelector('#hide').onclick=()=>paste.blur();
-document.querySelector('#del').onclick=()=>key(0xff08,'Backspace');
+document.querySelector('#del').onclick=()=>{if(paste.value)clearBuffer();else key(0xff08,'Backspace')};
+document.querySelector('#apply').onclick=async()=>{
+ if(!connected||ended||paused||actionPending||!rfb)return;
+ if(!paste.value||paste.value.length>200||/[\x00-\x1f\x7f-\x9f]/.test(paste.value)){
+    feedback.textContent='Вставь одну строку до 200 символов.';return
+ }
+ const session=rfb;
+ actionPending=true;controls();session.viewOnly=true;
+ try{
+   const result=await request('/account-api/action',{action:'ready'});
+   if(!result.ready||rfb!==session||!connected||ended||paused||document.hidden)throw Error('Проверь подключение и поле.');
+   session.viewOnly=false;
+   for(const c of paste.value){
+     const n=c.codePointAt(0);
+     session.sendKey(n<256?n:0x01000000+n,'Unidentified');
+   }
+   clearBuffer();feedback.textContent='Проверь результат в OpenSooq. Next нажми на сайте.'
+ }catch(err){feedback.textContent=err.message||'Проверь выбранное поле.'}
+ finally{actionPending=false;if(rfb===session&&connected&&!paused&&!ended)session.viewOnly=false;controls()}
+};
 let caps=false;
 function draw(){
  const panel=document.querySelector('#keys');panel.replaceChildren();
@@ -3664,7 +3704,7 @@ document.querySelector('#enter').onclick=()=>key(0xff0d,'Enter');document.queryS
 for(const name of ['login','wide','chats','save','close','focus'])document.querySelector('#'+name).onclick=()=>action(name);
 document.querySelector('#scale').onclick=()=>{if(!rfb)return;large=!large;rfb.scaleViewport=!large;rfb.clipViewport=large;rfb.dragViewport=large;document.querySelector('#scale').textContent=large?'Уместить экран':'Крупнее';notice(large?'Экран увеличен. Перетаскивайте его, чтобы увидеть нужное место.':'Весь экран помещается в окне.')};
 reconnect.onclick=()=>{if(rfb){rfb.disconnect();rfb=null}screen.replaceChildren();connect(false)};
-window.addEventListener('pagehide',()=>{if(rfb)rfb.disconnect()});
+window.addEventListener('pagehide',()=>{paste.value='';if(rfb)rfb.disconnect()});
 setInterval(async()=>{if(ended||connecting)return;try{const state=await request('/account-api/state');if(state.paused&&!paused){paused=true;blank();notice(state.message);reconnect.style.display='none'}}catch{}},2500);
 controls();connect(Boolean(token));
 </script></body></html>
@@ -3765,7 +3805,7 @@ class AccountWebServer:
 
     async def health(self, request):
         from aiohttp import web
-        return web.json_response({'status':'ok','version':'v49-mobile'})
+        return web.json_response({'status':'ok','version':'v50-mobile'})
 
     async def page(self, request):
         from aiohttp import web
@@ -3788,7 +3828,7 @@ class AccountWebServer:
             await manager.page.bring_to_front()
             token = manager.token
             remaining = max(1, int(manager.expires - time.monotonic()))
-        response = web.json_response({'message': 'Chrome готов. Войдите в OpenSooq на удалённом экране.', 'version': '49'})
+        response = web.json_response({'message': manager.note, 'version': '50'})
         response.set_cookie(self.COOKIE, token, max_age=remaining, path='/', secure=True, httponly=True, samesite='Strict')
         return response
 
@@ -3804,7 +3844,7 @@ class AccountWebServer:
         from aiohttp import web
         credential = self.check(request, origin=True)
         data = await self.request_json(request)
-        if data.get('action') not in {'login', 'wide', 'chats', 'save', 'close', 'focus'}:
+        if data.get('action') not in {'login', 'wide', 'chats', 'save', 'close', 'focus', 'ready'}:
             raise ValueError('Действие не поддерживается.')
         result = await asyncio.wait_for(self.service.account_login.action(credential, data), 40)
         response = web.json_response(result)
@@ -4075,7 +4115,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text('Задай ADMIN_ID в Render.')
             return
         if command=='/iphone':
-            await message.reply_text('Команды iPhone больше не нужны. Вход — /account kw. Кнопка отправит '+script_config(service.db)['hello'])
+            await message.reply_text('Команды iPhone больше не нужны. Вход — /account sa. Кнопка отправит '+script_config(service.db)['hello'])
             return
         try:
             await service.account_login.command(message,command)
@@ -4107,7 +4147,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text('Поиск уже выполняется или приостановлен.')
         return
     if command == '/version':
-        await message.reply_text('Версия v49-mobile · загрузка HTTP с резервным Chrome.')
+        await message.reply_text('Версия v50-mobile · загрузка HTTP с резервным Chrome.')
         return
     if not service.permitted(user.id):
         await handle_commands(update, context)
@@ -4469,7 +4509,7 @@ class HealthServer:
         from aiohttp import web
 
         async def health(request):
-            return web.json_response({'status': 'ok', 'version': 'parser-v49-mobile'})
+            return web.json_response({'status': 'ok', 'version': 'parser-v50-mobile'})
         app = web.Application()
         app.router.add_get('/healthz', health)
         app.router.add_get('/', health)
@@ -4521,7 +4561,7 @@ def build_app(token, allowed, database):
     async def setup(app):
         service = Service(app.bot, allowed, database)
         app.bot_data['service'] = service
-        log.info('[startup] parser-v49-mobile database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
+        log.info('[startup] parser-v50-mobile database=%s data_dir=%s transport=Chrome', Path(database).resolve(), DATA_DIR.resolve())
         if os.getenv('PORT'):
             server = AccountWebServer(service)
             await server.start(int(os.environ['PORT']))
